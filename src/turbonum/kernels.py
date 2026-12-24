@@ -1,0 +1,227 @@
+"""The functions that numpy runs on one core: long 1-D arrays on turbonum's own
+kernels, rows and lookups shared out over threads.
+
+Each function here takes the original and its arguments, and returns the
+result, or None for an input that is numpy's. An exception means the same: the
+original then runs and reports what is wrong itself.
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from . import _core, split
+
+MIN_LONG = 1 << 16    # items of a line for a kernel
+MIN_BYTES = 1 << 20   # of a line, where numpy has a fast loop too
+MIN_PLACES = 1 << 19  # items to look through for those that are not zero
+MIN_ITEMS = 1 << 17   # of an array, before its rows are shared out
+_TYPES = {np.dtype(c).num for c in "dfilqILQ"}  # C types: 'l' and 'q' may be the same size
+_BOOL = np.dtype(bool).num
+_COUNT = np.dtype(np.intp).num
+
+
+def _solid(x) -> bool:
+    return type(x) is np.ndarray and x.size >= MIN_LONG and x.flags.c_contiguous and x.flags.aligned
+
+
+def _long(x) -> bool:
+    """Whether the kernels can read x, and it pays."""
+    if not _solid(x) or x.dtype.num not in _TYPES or not x.dtype.isnative or x.dtype.metadata is not None:
+        return False
+    return _core.threads() > 1 and not split.in_worker()
+
+
+def _large(x) -> bool:
+    return _long(x) and x.nbytes >= MIN_BYTES
+
+
+def _whole(x, axis) -> bool:
+    """Whether `axis` stands for all of x in one line."""
+    return axis is None or (x.ndim == 1 and type(axis) is int and axis in (0, -1))
+
+
+def _plain(x) -> bool:
+    return type(x) is np.ndarray and x.dtype.kind in "biuf" and x.dtype.isnative
+
+
+def _has_rows(x, axis) -> bool:
+    return _plain(x) and x.ndim == 2 and type(axis) is int and axis in (1, -1) and x.size >= MIN_ITEMS
+
+
+def _stable(kind, stable):
+    """True or False for a kind of sort; anything else is numpy's."""
+    if stable is not None:
+        return True if stable is True and kind is None else None
+    return {None: False, "quicksort": False, "stable": True, "mergesort": True}.get(kind)
+
+
+def sort(original, a, axis=-1, kind=None, *, stable=None):
+    if _has_rows(a, axis):
+        return split.rows(lambda part: original(part, 1, kind, stable=stable), a)
+    if not _large(a) or not _whole(a, axis):
+        return None
+    keep = _stable(kind, stable)
+    return None if keep is None else _core.sort(a, keep)
+
+
+def argsort(original, a, axis=-1, kind=None, *, stable=None):
+    if _has_rows(a, axis):
+        return split.rows(lambda part: original(part, 1, kind, stable=stable), a)
+    if not _long(a) or not _whole(a, axis):
+        return None
+    keep = _stable(kind, stable)
+    return None if keep is None else _core.argsort(a, not keep)
+
+
+def unique(original, ar, return_index=False, return_inverse=False, return_counts=False, axis=None, *, equal_nan=True):
+    if not _long(ar) or not _whole(ar, axis):
+        return None
+    found = _core.unique(ar, bool(return_index), bool(return_inverse), bool(return_counts), bool(equal_nan))
+    if found is None:
+        return None
+    if return_inverse:
+        at = 2 if return_index else 1
+        found = (*found[:at], found[at].reshape(ar.shape), *found[at + 1 :])
+    return found if len(found) > 1 else found[0]
+
+
+def isin(original, element, test_elements, assume_unique=False, invert=False, *, kind=None):
+    if not _long(element) or assume_unique or kind not in (None, "sort"):
+        return None
+    if type(test_elements) in (list, tuple):
+        test_elements = np.asarray(test_elements)
+    if type(test_elements) is not np.ndarray or test_elements.dtype != element.dtype or not test_elements.size:
+        return None
+    found = _core.isin(element, np.require(test_elements, requirements="CA"), bool(invert))
+    return None if found is None else found.reshape(element.shape)
+
+
+def bincount(original, x, /, weights=None, minlength=0):
+    if weights is not None or type(minlength) is not int or minlength < 0:
+        return None
+    if not _long(x) or x.ndim != 1 or x.dtype.kind != "i":
+        return None
+    return _core.bincount(x, minlength)
+
+
+def nonzero(original, a):
+    if type(a) is np.ndarray and a.dtype.num == _BOOL:
+        fits = _solid(a) and _core.threads() > 1 and not split.in_worker()
+    else:
+        fits = _long(a)
+    return (_core.nonzero(a),) if fits and a.ndim == 1 and a.size >= MIN_PLACES else None
+
+
+def where(original, condition, *choices):
+    if not choices:
+        return nonzero(original, condition)
+    x, y = choices
+    if not _large(x) or not _large(y) or not _solid(condition) or condition.dtype.num != _BOOL:
+        return None
+    if x.ndim != 1 or not x.shape == y.shape == condition.shape or x.dtype.num != y.dtype.num:
+        return None
+    return _core.choose(condition, x, y)
+
+
+def cumsum(original, a, axis=None):
+    if not _long(a) or not _whole(a, axis) or a.dtype.num != _COUNT:
+        return None
+    return _core.cumsum(a)
+
+
+class _Numpys(Exception):
+    """This input is numpy's."""
+
+
+class _Partitioned(np.ndarray):
+    """Stands in for the copy that numpy partitions to find order statistics.
+
+    `partition` has a kernel look up the values at the places asked for, and
+    reading those places gives them. The formula around it, its types and its
+    warnings stay numpy's own code. Any other use raises.
+    """
+
+    @classmethod
+    def of(cls, source, shape, skip_nan=False):
+        self = np.ndarray.__new__(cls, shape, source.dtype, bytes(source.itemsize), 0, (0,) * len(shape))
+        self._source, self._skip_nan = source, skip_nan
+        return self
+
+    def flatten(self, order="C"):
+        return self.of(self._source, (self.size,), self._skip_nan)
+
+    def copy(self, order="C"):
+        return self
+
+    def partition(self, kth, axis=-1, kind="introselect", order=None):
+        kth = np.asarray(kth)
+        if self.ndim != 1 or kth.dtype.kind != "i" or order is not None:
+            raise _Numpys
+        self._places = np.array(sorted({int(k) + self.size * (k < 0) for k in kth.ravel()}), dtype=np.intp)
+        self._values = _core.select(self._source, self._places.tolist(), self._skip_nan)
+        if self._values is None:
+            raise _Numpys
+
+    def _find(self, index):
+        index = np.asarray(index)
+        if index.dtype.kind != "i":
+            raise _Numpys
+        index = np.where(index < 0, index + self.size, index)
+        at = np.minimum(self._places.searchsorted(index), len(self._places) - 1)
+        if (self._places[at] != index).any():
+            raise _Numpys
+        return at
+
+    def __getitem__(self, key):
+        first, *rest = key if type(key) is tuple else (key,)
+        if type(first) is slice:
+            if rest or first.step is not None:
+                raise _Numpys
+            return self._values[self._find(np.arange(first.start, first.stop))]
+        return self._values[(self._find(first), *rest)]
+
+    def take(self, indices, axis=None, out=None, mode="raise"):
+        if out is not None or mode != "raise":
+            raise _Numpys
+        return self._values.take(self._find(indices))
+
+
+def median(original, a, axis=None, *, keepdims=False):
+    if _has_rows(a, axis) and keepdims is False:
+        return split.rows(lambda part: original(part, axis=1), a)
+    if not _large(a) or not _whole(a, axis):
+        return None
+    return original(_Partitioned.of(a, a.shape), axis=axis, keepdims=keepdims)
+
+
+def quantile(original, a, q, axis=None, *, method="linear", keepdims=False):
+    """np.quantile and np.percentile."""
+    if _has_rows(a, axis) and keepdims is False:
+        parts = split.pieces(lambda lo, hi: original(a[lo:hi], q, axis=1, method=method), split.bounds(len(a)))
+        # The quantiles come first in the shape, the rows last.
+        return None if parts is None else np.concatenate(parts, axis=-1)
+    if not _large(a) or not _whole(a, axis):
+        return None
+    return original(_Partitioned.of(a, a.shape), q, axis=axis, method=method, keepdims=keepdims)
+
+
+def nanmedian(original, a, axis=None):
+    if not _large(a) or not _whole(a, axis):
+        return None
+    valid = a.size - _core.count_nan(a)
+    return _median(_Partitioned.of(a, (valid,), skip_nan=True)) if valid else None
+
+
+_median = np.median
+
+
+def interp(original, x, xp, fp, *args, **kwargs):
+    if not all(map(_plain, (x, xp, fp))) or x.ndim != 1 or x.size < MIN_ITEMS:
+        return None
+    return split.rows(lambda part: original(part, xp, fp, *args, **kwargs), x)
+
+
+def searchsorted(original, a, v, *args, **kwargs):
+    if not _plain(a) or not _plain(v) or a.dtype != v.dtype or v.ndim != 1 or v.size < MIN_ITEMS:
+        return None
+    return split.rows(lambda part: original(a, part, *args, **kwargs), v)

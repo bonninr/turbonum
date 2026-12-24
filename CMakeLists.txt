@@ -14,7 +14,7 @@ if(NOT pybind11_DIR)
 endif()
 find_package(pybind11 CONFIG REQUIRED)
 
-pybind11_add_module(_core csrc/module.cpp csrc/pool.cpp)
+pybind11_add_module(_core csrc/module.cpp csrc/pool.cpp csrc/kernels.cpp csrc/order.cpp csrc/lookup.cpp)
 target_link_libraries(_core PRIVATE Python::NumPy)
 target_compile_definitions(_core PRIVATE NPY_NO_DEPRECATED_API=NPY_2_0_API_VERSION)
 if(MSVC)

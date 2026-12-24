@@ -1,0 +1,59 @@
+// Sorting, distinct values and order statistics of long 1-D arrays.
+//
+// A kernel returns false when the result depends on the steps of
+// numpy's own algorithm: that input is numpy's.
+#pragma once
+
+#include "keys.h"
+
+namespace turbo {
+
+template <class T>
+bool sort_values(const T* v, i64 n, bool stable, T* out);
+
+// The stable order of the rows. `distinct`: gives up at the first tie, whose
+// order numpy's default sort leaves open.
+template <class T>
+bool argsort(const T* v, i64 n, bool distinct, i64* out);
+
+// Values at the given places of the sorted array; with skip_nan, of the
+// numbers in it.
+template <class T>
+bool select(const T* v, i64 n, const i64* places, i64 count, bool skip_nan, T* out);
+
+template <class T>
+class Unique {
+ public:
+  // Finds the distinct values; read() then writes what was asked for.
+  bool find(const T* v, i64 n, bool index, bool inverse, bool equal_nan);
+  i64 size() const { return size_; }
+  void read(T* values, i64* index, i64* inverse, i64* counts) const;
+
+ private:
+  using K = Keys<T>;
+  using U = typename K::U;
+  struct Group {
+    U key;
+    i64 count, first;
+  };
+
+  bool find_few(const T* v, bool inverse);
+  void find_many(const T* v, bool rows);
+  T value(U key) const { return minus_zero_ && key == K::of(T{0}) ? static_cast<T>(-0.0) : K::back(key); }
+
+  i64 n_ = 0, size_ = 0, nans_ = 0, first_nan_ = 0;
+  bool minus_zero_ = false;
+  T nan_{};
+  // Few distinct values: the groups, and for each row its number in the table of its task.
+  bool few_ = false;
+  std::vector<Group> groups_;
+  std::vector<std::vector<u32>> number_;
+  std::unique_ptr<u32[]> code_;
+  // Many: the keys in order, and their rows.
+  std::unique_ptr<Buckets<T>> buckets_;
+  std::unique_ptr<U[]> keys_;
+  std::unique_ptr<u32[]> rows_;
+  std::vector<i64> before_;  // distinct values in the buckets before
+};
+
+}  // namespace turbo

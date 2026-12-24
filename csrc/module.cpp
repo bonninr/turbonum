@@ -4,6 +4,7 @@
 // replace one. The replacement here cuts a long loop into pieces and gives
 // them to the original loop, so the values are those of numpy, bit for bit,
 // and the ufunc stays the same object (`ufunc is np.exp` still holds).
+#define PY_ARRAY_UNIQUE_SYMBOL turbonum_array
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -20,9 +21,8 @@
 #include <utility>
 #include <vector>
 
+#include "kernels.h"
 #include "pool.h"
-
-namespace py = pybind11;
 
 namespace {
 
@@ -192,4 +192,5 @@ PYBIND11_MODULE(_core, m) {
   m.def("threads", &turbo::threads);
   m.def("set_inline", &turbo::set_inline, py::arg("on"));
   m.def("set_threads", &turbo::set_threads, py::arg("n"));
+  turbo::add_kernels(m);
 }
