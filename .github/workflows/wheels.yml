@@ -35,6 +35,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # numpy picks its loops by processor, and the runners differ.
+      - if: runner.os == 'Linux'
+        run: lscpu | grep "Model name"; if grep -q avx512f /proc/cpuinfo; then echo "avx512f"; else echo "without avx512f"; fi
       - uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93 # v4.4.0
         env:
           # A pull request gets one Python, a release all of them.
