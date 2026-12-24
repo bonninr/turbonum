@@ -1,0 +1,20 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=2.13", "numpy>=2.0"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "turbonum"
+version = "0.1.0"
+description = "Runs numpy on all cores, with the same results"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["numpy>=2.0"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.scikit-build]
+wheel.packages = ["src/turbonum"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
