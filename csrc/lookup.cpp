@@ -1,6 +1,7 @@
 #include "lookup.h"
 
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include <utility>
 

@@ -20,6 +20,7 @@ target_link_libraries(_core PRIVATE Python::NumPy)
 target_compile_definitions(_core PRIVATE NPY_NO_DEPRECATED_API=NPY_2_0_API_VERSION)
 if(MSVC)
   target_compile_options(_core PRIVATE /W4 /wd4127)
+  target_compile_definitions(_core PRIVATE _CRT_SECURE_NO_WARNINGS)  # getenv, strncpy
 else()
   target_compile_options(_core PRIVATE -Wall -Wextra -ffp-contract=off)  # a * b + c rounds twice, as in numpy
   if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")

@@ -1,4 +1,3 @@
-#define _CRT_SECURE_NO_WARNINGS  // strncpy
 // A numpy memory handler that keeps large freed blocks for reuse.
 //
 // The first touch of a fresh page costs a page fault: for an array of a few

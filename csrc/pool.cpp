@@ -1,4 +1,3 @@
-#define _CRT_SECURE_NO_WARNINGS  // getenv
 #include "pool.h"
 
 #if defined(__linux__)
