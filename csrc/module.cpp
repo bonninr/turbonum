@@ -213,10 +213,28 @@ bool plain(int type) {
          type == NPY_CFLOAT || type == NPY_CDOUBLE;
 }
 
+// f(x[i], y[i]) of the C library, in the order of turbo::Math.
+double from_library(turbo::Math f, double x, double y) {
+  using turbo::Math;
+  switch (f) {
+    case Math::exp: return std::exp(x);
+    case Math::log: return std::log(x);
+    case Math::sin: return std::sin(x);
+    case Math::cos: return std::cos(x);
+    case Math::arctan: return std::atan(x);
+    case Math::power: return std::pow(x, y);
+    case Math::arctan2: return std::atan2(x, y);
+    default: return 0;
+  }
+}
+
 // The kernel for a loop, if there is one and it gives the same bits.
 //
 // glibc states the errors of its functions since 2.28, and the kernels count
-// on them; numpy has loops of its own for some processors, with others.
+// on them. numpy has loops of its own for processors with AVX-512, which round
+// some numbers the other way, too seldom for a comparison of results to show it.
+// So numpy's loop has to agree with the C library everywhere, also where the
+// rounding is in doubt and any other loop would soon differ.
 turbo::MathLoop find_math(const Loop& f, const char* name, const int* types, void* data, turbo::Math& kind) {
   using turbo::Math;
   static constexpr std::pair<const char*, Math> kNames[] = {
@@ -228,6 +246,9 @@ turbo::MathLoop find_math(const Loop& f, const char* name, const int* types, voi
   kind = at->second;
 #if !defined(__GLIBC__) || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 28)
   if (kind < Math::fmod) return nullptr;
+#endif
+#ifdef TURBO_X86
+  if (kind < Math::fmod && !turbo::vector_code()) return nullptr;
 #endif
   Loop tried;
   tried.original = f.original;
@@ -254,6 +275,8 @@ turbo::MathLoop find_math(const Loop& f, const char* name, const int* types, voi
       else run_piece(tried, args, kTries, steps, data);
     }
     same = same && std::memcmp(expected.data(), found.data(), kTries * sizeof(double)) == 0;
+    for (std::size_t i = 0; i < kTries && same && kind < Math::fmod; ++i)
+      same = expected[i] == from_library(kind, x[i], y[step ? i : 0]);
   }
   std::fesetexceptflag(&before, FE_ALL_EXCEPT);
   return same ? tried.math : nullptr;

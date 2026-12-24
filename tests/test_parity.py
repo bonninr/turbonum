@@ -47,19 +47,6 @@ def outcome(f):
     return result, sorted({str(w.message) for w in seen})
 
 
-def check(f):
-    turbonum.uninstall()
-    expected = outcome(f)
-    turbonum.install()
-    found = outcome(f)
-    assert expected[1] == found[1]
-    if isinstance(expected[0], np.ndarray):
-        assert expected[0].dtype == found[0].dtype and expected[0].shape == found[0].shape
-        assert expected[0].tobytes() == found[0].tobytes()
-    else:
-        assert repr(expected[0]) == repr(found[0])
-
-
 @pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "i4", "u1"])
 @pytest.mark.parametrize("name", sorted(turbonum.UFUNCS))
 def test_ufunc(name, dtype):
@@ -350,13 +337,35 @@ def same(expected, found, where):
         assert expected == found, where
 
 
+def varies(f):
+    """Whether numpy itself gives other bytes from call to call. Its sort for ARM64 picks pivots at random, and
+    with them the order of zeros of both signs."""
+    turbonum.uninstall()
+    seen = set()
+    for _ in range(200):
+        found = outcome(f)[0]
+        seen.add(tuple(np.asarray(part).tobytes() for part in (found if isinstance(found, tuple) else (found,))))
+        if len(seen) > 1:
+            return True
+    return False
+
+
 def compare(f, where):
     turbonum.uninstall()
     expected = outcome(f)
     turbonum.install()
     found = outcome(f)
     assert expected[1] == found[1], where
-    same(expected[0], found[0], where)
+    try:
+        same(expected[0], found[0], where)
+    except AssertionError:
+        if not varies(f):
+            raise
+        np.testing.assert_equal(found[0], expected[0], where)
+
+
+def check(f):
+    compare(f, "")
 
 
 @pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "i4", "u8", "u4"])

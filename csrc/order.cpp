@@ -155,6 +155,8 @@ bool select_rows(const T* v, i64 rows, i64 length, const i64* places, i64 count,
   std::atomic<bool> fine{true};
   run_ranges(static_cast<int>(std::min<i64>(pieces_for(rows * length), rows)), rows, [&](int, i64 lo, i64 hi) {
     std::vector<T> all, found(static_cast<std::size_t>(count));
+    typename Keys<T>::U nan_bits = 0;
+    bool nan_kept = false;
     for (i64 r = lo; r < hi && fine.load(std::memory_order_relaxed); ++r) {
       const T* x = v + r * length;
       if (!loops<T>().select(x, length, places, count, found.data())) {
@@ -170,6 +172,18 @@ bool select_rows(const T* v, i64 rows, i64 length, const i64* places, i64 count,
         all.resize(static_cast<std::size_t>(length));
         if (nans) {
           std::copy(x, x + length, all.begin());
+          // numpy partitions the row, which leaves the bits of NaN alone; its sort
+          // writes others on some processors.
+          const auto bits = std::bit_cast<typename Keys<T>::U>(*std::find_if(x, x + length, [](T a) { return a != a; }));
+          if (bits != nan_bits) {
+            T left{};
+            nan_kept = sorted_nan<T>(bits, left) && std::bit_cast<typename Keys<T>::U>(left) == bits;
+            nan_bits = bits;
+          }
+          if (!nan_kept) {
+            fine = false;
+            break;
+          }
           numpy_sort(all.data(), length);
         } else {
           sort_copy(x, length, all.data());
