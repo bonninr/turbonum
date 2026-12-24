@@ -7,7 +7,7 @@ import turbonum
 turbonum.install()
 ```
 
-Status: draft. Tested on Windows x64 with Python 3.13 and numpy 2.5.
+Status: draft. Tested on Linux x64 with Python 3.13 and numpy 2.5.
 
 ## What is faster
 
@@ -17,38 +17,55 @@ Status: draft. Tested on Windows x64 with Python 3.13 and numpy 2.5.
 - **Lookups**: `np.interp` and `np.searchsorted`.
 - **Short arrays**: `np.sort` and `np.exp` of 64-bit numbers from a few items on, on processors with AVX2.
 
-Speed-up over numpy 2.5.5, 2,000,000 values, 8 threads on an 8-core i7-9700 with other programs running, 100 % CPU load (`python bench/bench.py 2000000 3`). float64 unless noted; `ids` are integers below 1000:
+Speed-up over numpy 2.5.5, 2,000,000 values, 8 threads on a 4-core Xeon E3-1240 v3 with Linux, otherwise idle, median of 3 rounds (`python bench/bench.py 2000000 3`). float64 unless noted; `ids` are integers below 1000:
 
 | Case | numpy ms | turbonum ms | Faster |
 |---|---|---|---|
-| unique, integers | 3162.98 | 30.40 | 104.04x |
-| isin, 100,000 values | 1279.57 | 13.85 | 92.37x |
-| unique with inverse, ids | 557.99 | 15.95 | 34.99x |
-| argsort, stable | 558.81 | 49.95 | 11.19x |
-| argsort | 396.44 | 40.44 | 9.80x |
-| unique, ids | 41.53 | 5.45 | 7.61x |
-| sort, stable | 244.04 | 34.36 | 7.10x |
-| unique | 203.76 | 36.26 | 5.62x |
-| percentile, three | 53.71 | 10.48 | 5.13x |
-| nanmedian | 48.85 | 9.79 | 4.99x |
-| bincount, ids | 12.80 | 3.11 | 4.12x |
-| searchsorted | 358.85 | 91.46 | 3.92x |
-| power | 70.43 | 18.00 | 3.91x |
-| floor_divide | 59.75 | 16.77 | 3.56x |
-| interp | 378.10 | 109.39 | 3.46x |
-| percentile, rows | 31.46 | 9.93 | 3.17x |
-| sort | 55.67 | 18.44 | 3.02x |
-| median, rows | 34.28 | 11.62 | 2.95x |
-| median | 26.01 | 9.52 | 2.73x |
-| sort, float32 | 33.96 | 13.95 | 2.43x |
-| nonzero, booleans | 9.66 | 4.19 | 2.31x |
-| exp | 14.86 | 6.55 | 2.27x |
-| where | 23.19 | 11.89 | 1.95x |
-| x * 2.5 + y | 31.31 | 16.31 | 1.92x |
-| cumsum, ids | 21.13 | 16.82 | 1.26x |
-| exp, 1000 items | 14.99 | 14.58 | 1.03x |
-| sort, 1000 items | 22.36 | 23.49 | 0.95x |
-| geometric mean of 44 cases | | | **4.14x** |
+| unique, integers | 1132.86 | 12.63 | 89.72x |
+| isin | 226.70 | 5.80 | 39.12x |
+| unique, inverse | 150.17 | 6.46 | 23.24x |
+| unique, ids | 66.45 | 3.98 | 16.69x |
+| sort, stable | 178.79 | 11.84 | 15.10x |
+| argsort, stable | 248.11 | 17.51 | 14.17x |
+| isin, ids | 12.13 | 1.11 | 10.92x |
+| argsort, stable, ids | 168.71 | 15.75 | 10.71x |
+| argsort | 132.33 | 18.24 | 7.26x |
+| exp | 12.95 | 1.80 | 7.18x |
+| interp | 309.46 | 51.88 | 5.97x |
+| sort, rows | 17.54 | 2.96 | 5.93x |
+| percentile | 35.48 | 6.38 | 5.56x |
+| floor_divide | 35.29 | 6.38 | 5.54x |
+| hypot | 38.30 | 7.34 | 5.22x |
+| fmod | 24.10 | 4.62 | 5.22x |
+| cbrt | 56.33 | 10.96 | 5.14x |
+| sin | 24.40 | 4.77 | 5.12x |
+| searchsorted | 246.03 | 49.90 | 4.93x |
+| power | 42.09 | 9.14 | 4.60x |
+| log1p | 23.43 | 5.47 | 4.28x |
+| tanh | 32.70 | 7.74 | 4.22x |
+| arctan2 | 44.68 | 10.69 | 4.18x |
+| arctan | 17.79 | 4.44 | 4.01x |
+| log | 12.82 | 3.32 | 3.86x |
+| median, rows | 23.24 | 6.26 | 3.71x |
+| argsort, rows | 45.64 | 12.65 | 3.61x |
+| unique, counts | 48.93 | 13.83 | 3.54x |
+| where | 8.69 | 2.57 | 3.38x |
+| sort, integers | 41.37 | 12.42 | 3.33x |
+| percentile, rows | 20.05 | 6.05 | 3.32x |
+| cumsum, integers | 4.86 | 1.60 | 3.04x |
+| median | 17.31 | 5.89 | 2.94x |
+| nanmedian | 19.96 | 6.81 | 2.93x |
+| unique | 34.81 | 12.02 | 2.90x |
+| sort | 31.04 | 11.81 | 2.63x |
+| sqrt | 4.21 | 1.64 | 2.57x |
+| sort, float32 | 17.06 | 7.64 | 2.23x |
+| bincount | 3.45 | 1.60 | 2.16x |
+| nonzero | 1.50 | 0.77 | 1.96x |
+| exp, 1000 items | 7.44 | 3.94 | 1.89x |
+| x + y | 3.56 | 2.42 | 1.47x |
+| sort, 1000 items | 8.19 | 6.17 | 1.33x |
+| x * 2.5 + y | 4.99 | 3.95 | 1.26x |
+| geometric mean of 44 cases | | | **4.85x** |
 
 ## How it works
 
