@@ -1,4 +1,5 @@
 """Every accelerated call against numpy itself, bit for bit."""
+import collections
 import math
 import os
 import pickle
@@ -340,12 +341,13 @@ def same(expected, found, where):
 
 
 def varies(f):
-    """Whether numpy itself gives other bytes from call to call. Its sort for ARM64 picks pivots at random, and
-    with them the order of zeros of both signs."""
+    """Whether numpy itself gives other bytes from call to call. Its sort for ARM64 picks pivots at random and by
+    their place in memory, and with them the order of zeros of both signs."""
     turbonum.uninstall()
-    seen = set()
+    seen, kept = set(), collections.deque(maxlen=50)  # results that are kept make the next ones go elsewhere
     for _ in range(200):
         found = outcome(f)[0]
+        kept.append(found)
         seen.add(tuple(np.asarray(part).tobytes() for part in (found if isinstance(found, tuple) else (found,))))
         if len(seen) > 1:
             return True
