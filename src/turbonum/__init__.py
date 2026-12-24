@@ -19,15 +19,18 @@ __version__ = "0.2.0"
 __all__ = ["install", "installed", "parallelize", "restore", "set_threads", "threads", "uninstall"]
 
 # ufunc: the fewest elements worth a thread. The dearer an element, the fewer.
-_COSTLY, _MEDIUM, _CHEAP = 1 << 14, 1 << 15, 1 << 17
+_COSTLY, _CHEAP = 1 << 14, 1 << 15
 UFUNCS = {
     **dict.fromkeys(
         """exp exp2 expm1 log log2 log10 log1p sin cos tan arcsin arccos arctan sinh cosh tanh arcsinh arccosh
         arctanh cbrt power float_power arctan2 hypot logaddexp logaddexp2""".split(),
         _COSTLY,
     ),
-    **dict.fromkeys("floor_divide remainder fmod sqrt divide rint floor ceil trunc".split(), _MEDIUM),
-    **dict.fromkeys("add subtract multiply negative absolute square maximum minimum fmax fmin".split(), _CHEAP),
+    **dict.fromkeys(
+        """floor_divide remainder fmod sqrt divide rint floor ceil trunc add subtract multiply negative absolute square
+        maximum minimum fmax fmin""".split(),
+        _CHEAP,
+    ),
 }
 
 _undo: list = []

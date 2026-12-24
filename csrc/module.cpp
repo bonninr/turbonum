@@ -17,6 +17,8 @@
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -24,6 +26,7 @@
 
 #include "api.h"
 #include "kernels.h"
+#include "math.h"
 #include "memory.h"
 #include "pool.h"
 #include "stream.h"
@@ -39,7 +42,8 @@ struct Loop {
   int index = 0, nin = 0, nargs = 0;
   std::atomic<npy_intp> grain{0};  // fewest elements worth a thread
   std::array<npy_intp, kMaxArgs> sizes{};
-  bool exp = false;  // vector_exp gives the same values
+  turbo::MathLoop math = nullptr;  // gives the same values, but for the places it names
+  turbo::Math math_kind = turbo::Math::count;
 };
 
 Loop g_loops[kMaxLoops];
@@ -68,34 +72,46 @@ bool independent(const Loop& f, char** args, npy_intp n, const npy_intp* steps) 
 
 // The loop on one core.
 void run_piece(const Loop& f, char** args, npy_intp n, const npy_intp* steps, void* data) {
-  constexpr npy_intp kItem = sizeof(double);
-  const char *x = args[0], *y = args[1];
-  if (!f.exp || n < 8 || steps[0] != kItem || steps[1] != kItem || (x != y && x < y + n * kItem && y < x + n * kItem)) {
+  constexpr npy_intp kItem = sizeof(double), kBlock = turbo::kMathBlock;
+  const int o = f.nin;
+  bool fast = f.math && n >= 8 && steps[o] == kItem;
+  for (int k = 0; k < o && fast; ++k) {
+    const npy_intp size = steps[k] ? n * kItem : kItem;
+    fast = steps[k] == kItem ? args[k] == args[o] || args[k] >= args[o] + size || args[o] >= args[k] + size
+                             : steps[k] == 0 && o == 2 && (args[k] >= args[o] + n * kItem || args[o] >= args[k] + size);
+  }
+  // numpy squares by a product instead, faster than any power.
+  if (fast && f.math_kind == turbo::Math::power && steps[1] == 0) fast = *reinterpret_cast<const double*>(args[1]) != 2.0;
+  if (!fast) {
     f.original(args, &n, steps, data);
     return;
   }
-  const auto fits = [&](npy_intp i) {  // below 700 on either side, asked without raising a flag for NaN
-    return std::isless(std::fabs(reinterpret_cast<const double*>(x)[i]), 700.0);
-  };
-  if (!fits(0) && !fits(n / 2) && !fits(n - 1)) {  // likely none does, and all would be computed twice
-    f.original(args, &n, steps, data);
-    return;
-  }
-  constexpr npy_intp kBlock = 256;
   int open[kBlock];
-  double x_open[kBlock], y_open[kBlock];
-  for (npy_intp i = 0; i < n; i += kBlock) {
-    const int length = static_cast<int>(std::min(kBlock, n - i));
-    auto* out = reinterpret_cast<double*>(args[1] + i * kItem);
-    const npy_intp count = turbo::vector_exp(reinterpret_cast<const double*>(args[0] + i * kItem), length, out, open, x_open);
+  double held[2][kBlock], asked[2][kBlock], found[kBlock];  // held: numbers in place of a scalar or of the output
+  for (int k = 0; k < o; ++k)
+    if (steps[k] == 0) std::fill(held[k], held[k] + kBlock, *reinterpret_cast<const double*>(args[k]));
+  // A few first: with overflows, NaN and the like in most places all would be computed twice.
+  for (npy_intp i = 0, length = 32; i < n; i += length, length = kBlock) {
+    length = std::min(length, n - i);
+    auto* out = reinterpret_cast<double*>(args[o]) + i;
+    const double* in[2] = {};
+    char* part[3];
+    for (int k = 0; k < o; ++k) {
+      in[k] = steps[k] ? reinterpret_cast<const double*>(args[k]) + i : held[k];
+      if (in[k] == out) in[k] = std::copy(out, out + length, held[k]) - length;
+      part[k] = steps[k] ? reinterpret_cast<char*>(asked[k]) : args[k];
+    }
+    const npy_intp count = f.math(in[0], in[1], static_cast<int>(length), out, open);
     if (count == 0) continue;
-    char* part[] = {reinterpret_cast<char*>(x_open), reinterpret_cast<char*>(y_open)};
+    for (int k = 0; k < o; ++k)
+      for (npy_intp j = 0; j < count && steps[k]; ++j) asked[k][j] = in[k][open[j]];
+    part[o] = reinterpret_cast<char*>(found);
     f.original(part, &count, steps, data);
-    for (npy_intp k = 0; k < count; ++k) out[open[k]] = y_open[k];
-    if (count > length / 2 && i + kBlock < n) {  // overflows, NaN: not worth trying on
-      char* others[] = {args[0] + (i + kBlock) * kItem, args[1] + (i + kBlock) * kItem};
-      const npy_intp left = n - i - kBlock;
-      f.original(others, &left, steps, data);
+    for (npy_intp j = 0; j < count; ++j) out[open[j]] = found[j];
+    if (count > length / 2 && i + length < n) {
+      const npy_intp left = n - i - length;
+      for (int k = 0; k < f.nargs; ++k) part[k] = args[k] + (i + length) * steps[k];
+      f.original(part, &left, steps, data);
       return;
     }
   }
@@ -197,24 +213,50 @@ bool plain(int type) {
          type == NPY_CFLOAT || type == NPY_CDOUBLE;
 }
 
-// Whether a loop is the C library's exp, and that one as exact as vector_exp
-// wants it. glibc states an error below 0.512 units in the last place since 2.28.
-bool exact_exp(const PyUFuncObject* u, PyUFuncGenericFunction loop, void* data, const int* types) {
-#if defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 28)
-  if (!turbo::vector_code() || std::string(u->name) != "exp" || types[0] != NPY_DOUBLE || types[1] != NPY_DOUBLE) return false;
-  constexpr int kTries = 2000;
-  std::vector<double> x(kTries), y(kTries);
-  for (int i = 0; i < kTries; ++i) x[static_cast<std::size_t>(i)] = std::sin(i * 1.7) * (i % 2 ? 1.5 : 690.0);
-  char* args[] = {reinterpret_cast<char*>(x.data()), reinterpret_cast<char*>(y.data())};
-  const npy_intp n = kTries, steps[] = {sizeof(double), sizeof(double)};
-  loop(args, &n, steps, data);
-  for (std::size_t i = 0; i < kTries; ++i)
-    if (y[i] != std::exp(x[i])) return false;
-  return true;
-#else
-  (void)u, (void)loop, (void)data, (void)types;
-  return false;
+// The kernel for a loop, if there is one and it gives the same bits.
+//
+// glibc states the errors of its functions since 2.28, and the kernels count
+// on them; numpy has loops of its own for some processors, with others.
+turbo::MathLoop find_math(const Loop& f, const char* name, const int* types, void* data, turbo::Math& kind) {
+  using turbo::Math;
+  static constexpr std::pair<const char*, Math> kNames[] = {
+      {"exp", Math::exp},     {"log", Math::log},         {"sin", Math::sin},   {"cos", Math::cos},
+      {"arctan", Math::arctan}, {"power", Math::power},   {"float_power", Math::power}, {"arctan2", Math::arctan2},
+      {"fmod", Math::fmod},   {"remainder", Math::remainder}, {"floor_divide", Math::floor_divide}};
+  const auto* at = std::find_if(std::begin(kNames), std::end(kNames), [&](const auto& k) { return std::strcmp(k.first, name) == 0; });
+  if (at == std::end(kNames) || !std::all_of(types, types + f.nargs, [](int t) { return t == NPY_DOUBLE; })) return nullptr;
+  kind = at->second;
+#if !defined(__GLIBC__) || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 28)
+  if (kind < Math::fmod) return nullptr;
 #endif
+  Loop tried;
+  tried.original = f.original;
+  tried.nin = f.nin;
+  tried.nargs = f.nargs;
+  tried.math = turbo::math_loop(kind);
+  tried.math_kind = kind;
+  if (!tried.math) return nullptr;
+  constexpr npy_intp kTries = 2048;
+  std::vector<double> x(kTries), y(kTries), expected(kTries), found(kTries);
+  for (std::size_t i = 0; i < kTries; ++i) {
+    x[i] = std::fabs(std::sin(static_cast<double>(i) * 1.7)) * (i % 3 ? 1.5 : 60.0) + 1e-3;
+    y[i] = std::sin(static_cast<double>(i) * 2.3 + 1) * (i % 2 ? 1.0 : 30.0);
+  }
+  std::fexcept_t before;
+  std::fegetexceptflag(&before, FE_ALL_EXCEPT);
+  bool same = true;
+  for (const npy_intp step : {npy_intp{sizeof(double)}, npy_intp{0}}) {
+    const npy_intp steps[] = {sizeof(double), f.nin == 2 ? step : npy_intp{sizeof(double)}, sizeof(double)};
+    char* args[] = {reinterpret_cast<char*>(x.data()), reinterpret_cast<char*>(y.data()), nullptr};
+    for (auto* out : {&expected, &found}) {
+      args[f.nin] = reinterpret_cast<char*>(out->data());
+      if (out == &expected) f.original(args, &kTries, steps, data);
+      else run_piece(tried, args, kTries, steps, data);
+    }
+    same = same && std::memcmp(expected.data(), found.data(), kTries * sizeof(double)) == 0;
+  }
+  std::fesetexceptflag(&before, FE_ALL_EXCEPT);
+  return same ? tried.math : nullptr;
 }
 
 // Replaces every loop over plain numbers; returns the slots taken.
@@ -248,7 +290,7 @@ std::vector<int> parallelize(const py::object& ufunc, npy_intp grain) {
       f.nargs = u->nargs;
       f.original = u->functions[k];
       for (int i = 0; i < u->nargs; ++i) f.sizes[static_cast<std::size_t>(i)] = item_size(types[i]);
-      f.exp = exact_exp(u, f.original, u->data ? const_cast<void*>(u->data[k]) : nullptr, types);
+      f.math = find_math(f, u->name, types, u->data ? const_cast<void*>(u->data[k]) : nullptr, f.math_kind);
       ++g_count;
     } else if (f.original != u->functions[k]) {
       continue;  // somebody else replaced it since
@@ -258,6 +300,14 @@ std::vector<int> parallelize(const py::object& ufunc, npy_intp grain) {
       taken.push_back(slot);
   }
   return taken;
+}
+
+// The ufuncs with a kernel of math.h for float64, once replaced.
+std::vector<std::string> math_kernels() {
+  std::vector<std::string> names;
+  for (int slot = 0; slot < g_count; ++slot)
+    if (g_loops[slot].math) names.emplace_back(g_loops[slot].ufunc->name);
+  return names;
 }
 
 // Puts the original loops back.
@@ -275,7 +325,7 @@ int restore(const py::object& ufunc) {
   return count;
 }
 
-// Whether the C library's exp is as exact as vector_exp wants it.
+// Whether the C library's exp is as exact as its kernel wants it.
 bool exp_agrees() {
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 28)
   return turbo::vector_code_any();
@@ -285,18 +335,19 @@ bool exp_agrees() {
 }
 
 void plain_exp(const double* x, std::int64_t n, double* out) {
-  static const bool fast = exp_agrees();
-  constexpr std::int64_t kBlock = 256;
+  static const turbo::MathLoop fast = exp_agrees() ? turbo::math_loop(turbo::Math::exp) : nullptr;
+  constexpr std::int64_t kBlock = turbo::kMathBlock;
   int open[kBlock];
-  double x_open[kBlock];
+  double kept[kBlock];
   for (std::int64_t i = 0; i < n; i += kBlock) {
     const int length = static_cast<int>(std::min(kBlock, n - i));
     if (!fast) {
       for (int k = 0; k < length; ++k) out[i + k] = std::exp(x[i + k]);
       continue;
     }
-    const int count = turbo::vector_exp(x + i, length, out + i, open, x_open);
-    for (int k = 0; k < count; ++k) out[i + open[k]] = std::exp(x_open[k]);
+    std::copy(x + i, x + i + length, kept);  // out may be x
+    const int count = fast(kept, nullptr, length, out + i, open);
+    for (int k = 0; k < count; ++k) out[i + open[k]] = std::exp(kept[open[k]]);
   }
 }
 
@@ -317,6 +368,7 @@ PYBIND11_MODULE(_core, m) {
   if (import_numpy() != 0) throw py::error_already_set();
   m.def("parallelize", &parallelize, py::arg("ufunc"), py::arg("grain"));
   m.def("restore", &restore, py::arg("ufunc"));
+  m.def("math_kernels", &math_kernels);
   m.def("threads", &turbo::threads);
   m.def("set_inline", &turbo::set_inline, py::arg("on"));
   m.def("set_threads", &turbo::set_threads, py::arg("n"));

@@ -921,3 +921,62 @@ def test_plain_loops():
         print("same")"""
     found = subprocess.run([sys.executable, "-c", code], env={**os.environ, "TURBONUM_SIMD": "basic"}, capture_output=True, text=True)
     assert found.stdout.strip() == "same", found.stderr
+
+
+MATH = {"exp": 1, "log": 1, "sin": 1, "cos": 1, "arctan": 1, "power": 2, "float_power": 2, "arctan2": 2, "fmod": 2, "remainder": 2, "floor_divide": 2}
+
+
+def _spread(seed, n=120_011):
+    """Numbers of every size and kind, those next to a multiple of pi / 2 and halfway cases included."""
+    r = np.random.default_rng(seed)
+    plain, sign = r.random(n), r.choice([-1.0, 1.0], n)
+    kinds = [
+        plain + 0.1,
+        sign * plain * 60,
+        sign * np.exp2(r.integers(-1074, 1024, n)) * (1 + plain),
+        np.nextafter(np.rint(plain * 9000) * (np.pi / 2), sign * np.inf),
+        np.rint(sign * plain * 40) / 4,
+        1 + sign * np.exp2(-r.integers(1, 53, n).astype("f8")),
+        np.resize(SPECIAL, n),
+    ]
+    return kinds, np.choose(r.integers(0, len(kinds), n), kinds)
+
+
+@pytest.mark.parametrize("name", MATH)
+def test_math(name):
+    f = getattr(np, name)
+    with np.errstate(all="ignore"):
+        (xs, x), (ys, y) = _spread(1), _spread(2)
+    if MATH[name] == 1:
+        for v in [*xs, x]:
+            check(lambda: f(v))
+        check(lambda: f(x[::3]))
+        check(lambda: f(x, out=x.copy()))
+        return
+    for a in [*xs, x]:
+        for b in (ys[0], ys[1], ys[4], y):
+            check(lambda: f(a, b))
+    for scalar in (0.5, 2.0, 3.0, -1.0, -1.5, 0.1, 0.0, -0.0, 1.0, 1e300, np.inf, np.nan):
+        check(lambda: f(x, scalar))
+        check(lambda: f(scalar, x))
+        check(lambda: f(xs[0], scalar))
+
+    def onto(which):
+        a, b = x.copy(), y.copy()
+        return f(a, b, out=(a, b)[which])
+
+    check(lambda: onto(0))
+    check(lambda: onto(1))
+    check(lambda: f(x, x))
+    check(lambda: f(x[:-1], x[1:]))
+    check(lambda: f(x[1:], x[:-1], out=x[1:].copy()))
+    check(lambda: f(x[::2], y[::2]))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="its compiler has none of the kernels")
+def test_math_kernels_run():
+    features = np._core._multiarray_umath.__cpu_features__
+    if not (features.get("AVX2") and features.get("FMA3")):
+        pytest.skip("for AVX2")
+    turbonum.install()
+    assert {"fmod", "remainder", "floor_divide"} <= set(turbonum._core.math_kernels())

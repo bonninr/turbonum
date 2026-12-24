@@ -547,12 +547,7 @@ void exp_registers(const double* x, int count, double* out, unsigned char* unsur
 
 }  // namespace
 
-int vector_exp(const double* x, int n, double* out, int* open, double* x_open) {
-  double kept[kMostExp];
-  if (x == out) {
-    std::memcpy(kept, x, static_cast<std::size_t>(n) * sizeof(double));
-    x = kept;
-  }
+int vector_exp(const double* x, const double*, int n, double* out, int* open) {
   alignas(8) unsigned char unsure[kMostExp / 4] = {};
   const int whole = n / 4, left = n % 4;
   exp_registers(x, whole, out, unsure);
@@ -567,9 +562,8 @@ int vector_exp(const double* x, int n, double* out, int* open, double* x_open) {
     u64 m;
     std::memcpy(&m, unsure + 8 * w, 8);
     for (; m; m &= m - 1) {
-      const int bit = static_cast<int>(_tzcnt_u64(m)), at = 32 * w + bit / 8 * 4 + bit % 8;
-      open[count] = at;
-      x_open[count++] = x[at];
+      const int bit = static_cast<int>(_tzcnt_u64(m));
+      open[count++] = 32 * w + bit / 8 * 4 + bit % 8;
     }
   }
   return count;
@@ -584,7 +578,6 @@ bool vector_sort(i64*, i64) { return false; }
 bool vector_sort(u64*, i64) { return false; }
 bool vector_sort(const double*, i64, double*) { return false; }
 bool vector_sort(const i64*, i64, i64*) { return false; }
-int vector_exp(const double*, int, double*, int*, double*) { return 0; }
 
 #endif
 

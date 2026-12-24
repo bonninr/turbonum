@@ -23,10 +23,7 @@ bool vector_sort(std::uint64_t* v, std::int64_t n);
 bool vector_sort(const double* v, std::int64_t n, double* out);
 bool vector_sort(const std::int64_t* v, std::int64_t n, std::int64_t* out);
 
-// exp(x) wherever the rounding is beyond doubt for every exp that errs by less
-// than 0.515 units in the last place. Writes the other places to `open` and
-// their arguments to `x_open`, and returns how many there are. n <= 256; out
-// may be x.
-int vector_exp(const double* x, int n, double* out, int* open, double* x_open);
+// The MathLoop for exp (math.h): several short loops, faster than one from math.inl.
+int vector_exp(const double* x, const double*, int n, double* out, int* open);
 
 }  // namespace turbo
