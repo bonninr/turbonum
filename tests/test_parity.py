@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 import turbonum
+from turbonum import split
 
 N = 600_011  # odd, so that pieces end off a vector boundary
 rng = np.random.default_rng(0)
@@ -990,8 +991,8 @@ def test_math(name):
 @pytest.mark.skipif(sys.platform == "win32", reason="its compiler has none of the kernels")
 def test_math_kernels_run():
     features = np._core._multiarray_umath.__cpu_features__
-    if not (features.get("AVX2") and features.get("FMA3")):
-        pytest.skip("for AVX2")
+    if os.environ.get("TURBONUM_SIMD") == "basic" or not features.get("SSE42"):
+        pytest.skip("for SSE4 and AVX2")
     turbonum.install()
     assert {"fmod", "remainder", "floor_divide"} <= set(turbonum._core.math_kernels())
 
@@ -1005,3 +1006,97 @@ def test_interp_rounds_once():
     slope = (value[j + 1] - value[j]) / (grid[j + 1] - grid[j])
     expected = [math.fma(s, a, b) for s, a, b in zip(slope.tolist(), (x - grid[j]).tolist(), value[j].tolist())]
     assert turbonum._core.interp(x, grid, value, 0.0, 0.0, True).tolist() == expected
+
+
+@pytest.mark.parametrize("given", [0, 2])
+def test_pieces_with_few_threads(given, monkeypatch):
+    """A system may refuse a new thread at any point: no piece runs twice, and
+    none is still at work after the call."""
+    start, left = threading.Thread.start, [given]
+
+    def refuse(self):
+        if not left[0]:
+            raise RuntimeError("can't start new thread")
+        left[0] -= 1
+        start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", refuse)
+    monkeypatch.setattr(split, "_threads", split._Threads())
+    x = np.zeros(80)
+
+    def job(lo, hi):
+        x[lo:hi] += 1
+        return lo
+
+    ranges = [(k, k + 10) for k in range(0, 80, 10)]
+    for calls in (1, 2):
+        found = split.pieces(job, ranges)
+        assert found == ([lo for lo, _ in ranges] if given else None)
+        assert (x == (calls if given else 0)).all()
+
+
+def test_failed_pieces(monkeypatch):
+    monkeypatch.setattr(split, "_threads", split._Threads())
+
+    def job(lo, hi):
+        if lo == 1:
+            raise ValueError
+
+    for _ in range(50):
+        assert split.pieces(job, [(k, k + 1) for k in range(4)]) is None
+    assert split.pieces(lambda lo, hi: lo, [(0, 1), (1, 2)]) == [0, 1]
+    assert split._threads._count == split._threads._idle == 3  # free again before a call returns
+
+
+FEW_THREADS = """
+import sys, threading
+import numpy as np, turbonum
+turbonum.set_threads(8)
+def results():
+    x = np.random.default_rng(0).normal(size=(1000, 700))
+    return [x * 2 + 1, np.sort(x, axis=1), np.sort(x.ravel()), np.exp(x), np.median(x, axis=1), np.asarray(x.sum()), np.argsort(x, axis=1)]
+expected = results()
+turbonum.install()
+if sys.argv[1] == "fork":
+    import os
+    y = np.random.default_rng(1).normal(size=400_000)
+    want = (y * 2 + 1).tobytes()
+    for _ in range(30):  # a worker may hold a lock just when the process divides
+        (y * 2 + 1).tobytes()
+        child = os.fork()
+        if not child:
+            os._exit(((y * 2 + 1).tobytes() != want))
+        if os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]):
+            sys.exit("wrong after fork")
+    results()
+    child = os.fork()
+    if child:
+        sys.exit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+else:
+    try:
+        threading.Thread(target=int).start()
+        sys.exit(77)
+    except RuntimeError:
+        pass
+same = all(a.tobytes() == b.tobytes() for a, b in zip(expected, results()))
+sys.stdout.flush()
+os._exit(not same) if sys.argv[1] == "fork" else sys.exit(not same)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs its limits")
+@pytest.mark.parametrize("way", ["fork", "none"])
+def test_without_threads(way):
+    """In a process made by fork, and where the system gives no threads at all:
+    none has room for a stack of 2^47 bytes."""
+    import resource
+
+    def limit():
+        if way == "none":
+            resource.setrlimit(resource.RLIMIT_STACK, (1 << 47, resource.getrlimit(resource.RLIMIT_STACK)[1]))
+
+    environment = {**os.environ, "OPENBLAS_NUM_THREADS": "1", "PYTHONWARNINGS": "ignore"}
+    done = subprocess.run([sys.executable, "-c", FEW_THREADS, way], env=environment, preexec_fn=limit, capture_output=True, text=True, timeout=120)
+    if done.returncode == 77:
+        pytest.skip("this system gives threads all the same")
+    assert done.returncode == 0, done.stderr[-2000:]

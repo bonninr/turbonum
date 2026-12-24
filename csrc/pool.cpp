@@ -3,6 +3,9 @@
 #if defined(__linux__)
 #include <sched.h>
 #endif
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -14,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -203,9 +207,21 @@ thread_local bool t_in_task = false, t_inline = false;
 
 class Pool {
  public:
-  // Never destroyed: joining threads while the process unloads can hang.
+  // Never destroyed: joining threads while the process unloads can hang. A
+  // process made by fork has none of the threads, and maybe a lock that one of
+  // them held, so it starts over with a pool of its own.
   static Pool& instance() {
-    static Pool* pool = new Pool;
+    Pool* pool = current().load(std::memory_order_acquire);
+    if (pool) return *pool;
+    static std::mutex making;
+    std::lock_guard<std::mutex> lock(making);
+    if (pool = current().load(std::memory_order_acquire); !pool) {
+#if !defined(_WIN32)
+      static const int noted = pthread_atfork(nullptr, nullptr, [] { current().store(nullptr, std::memory_order_release); });
+      (void)noted;
+#endif
+      current().store(pool = new Pool, std::memory_order_release);
+    }
     return *pool;
   }
 
@@ -221,7 +237,11 @@ class Pool {
     } else if (!one_at_a_time.try_lock()) {
       return false;
     }
-    for (; workers_ < limit - 1; ++workers_) std::thread([this, k = workers_ + 1] { worker(k); }).detach();
+    try {
+      for (; workers_ < limit - 1; ++workers_) std::thread([this, k = workers_ + 1] { worker(k); }).detach();
+    } catch (const std::system_error&) {  // the system has no more threads to give
+      limit = workers_ + 1;
+    }
     const auto job = std::make_shared<Job>(fn, tasks, limit - 1);
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -245,6 +265,11 @@ class Pool {
 
  private:
   static constexpr int kSpins = 2000, kMostThreads = 1024;
+
+  static std::atomic<Pool*>& current() {
+    static std::atomic<Pool*> pool{nullptr};
+    return pool;
+  }
 
   void work(Job& job, int number) {
     t_in_task = true;
