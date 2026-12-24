@@ -34,16 +34,21 @@ class Pool {
 
   int size() const { return size_; }
 
-  void run(int tasks, int limit, const std::function<void(int)>& fn) {
+  bool run(int tasks, int limit, const std::function<void(int)>& fn, bool wait) {
     if (tasks <= 1 || limit <= 1 || size_ == 1 || t_in_task || t_inline) {
       for (int t = 0; t < tasks; ++t) fn(t);
-      return;
+      return true;
+    }
+    std::unique_lock<std::mutex> one_at_a_time(caller_, std::defer_lock);
+    if (wait) {
+      one_at_a_time.lock();
+    } else if (!one_at_a_time.try_lock()) {
+      return false;
     }
     auto job = std::make_shared<Job>();
     job->fn = &fn;
     job->tasks = tasks;
     job->helpers = std::min({tasks, limit, size_}) - 1;
-    std::lock_guard<std::mutex> one_at_a_time(caller_);
     {
       std::lock_guard<std::mutex> lock(mutex_);
       job_ = job;
@@ -54,6 +59,7 @@ class Pool {
     std::unique_lock<std::mutex> lock(mutex_);
     finished_.wait(lock, [&] { return job->done.load() == tasks; });
     job_.reset();
+    return true;
   }
 
  private:
@@ -115,6 +121,10 @@ void set_threads(int n) { g_override = std::max(0, n); }
 
 void set_inline(bool on) { t_inline = on; }
 
-void run(int tasks, const std::function<void(int)>& job) { Pool::instance().run(tasks, threads(), job); }
+void run(int tasks, const std::function<void(int)>& job) { Pool::instance().run(tasks, threads(), job, true); }
+
+bool try_run(int tasks, const std::function<void(int)>& job) {
+  return Pool::instance().run(tasks, threads(), job, false);
+}
 
 }  // namespace turbo

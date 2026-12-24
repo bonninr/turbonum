@@ -12,10 +12,10 @@ import functools
 
 import numpy as np
 
-from . import kernels, split
+from . import kernels, memory, split
 from ._core import parallelize, restore, set_threads, threads
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = ["install", "installed", "parallelize", "restore", "set_threads", "threads", "uninstall"]
 
 # ufunc: the fewest elements worth a thread. The dearer an element, the fewer.
@@ -77,11 +77,13 @@ FUNCTIONS = {
 }
 
 
-def install() -> None:
+def install(keep: int = memory.KEEP) -> None:
     """Speeds up numpy in this process: the ufuncs in UFUNCS (operators such as
-    a + b included) and the functions in FUNCTIONS."""
+    a + b included) and the functions in FUNCTIONS. Up to `keep` bytes of freed
+    large arrays stay with the process, so that new ones need no fresh pages."""
     if _undo:
         return
+    _undo.append(memory.keep(keep))
     for name, grain in UFUNCS.items():
         ufunc = getattr(np, name)
         parallelize(ufunc, grain)

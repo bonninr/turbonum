@@ -4,10 +4,10 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "turbonum"
-version = "0.1.0"
+version = "0.2.0"
 description = "Runs numpy on all cores, with the same results"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = ["numpy>=2.5,<2.6"]
 
 [project.optional-dependencies]
@@ -16,5 +16,19 @@ test = ["pytest"]
 [tool.scikit-build]
 wheel.packages = ["src/turbonum"]
 
+# The C++ runtime goes into the module: nothing to install next to it.
+[tool.scikit-build.cmake.define]
+CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.cibuildwheel]
+skip = ["cp3??t-*", "*-musllinux_*"]
+build-verbosity = 1
+test-requires = ["pytest", "pytest-xdist"]
+test-command = "pytest -q -n auto {project}/tests"
+test-environment = { TURBO_THREADS = "4", PYTHONUTF8 = "1" }
+
+[tool.cibuildwheel.macos]
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }

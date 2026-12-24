@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "kernels.h"
+#include "memory.h"
 #include "pool.h"
 
 namespace {
@@ -193,4 +194,5 @@ PYBIND11_MODULE(_core, m) {
   m.def("set_inline", &turbo::set_inline, py::arg("on"));
   m.def("set_threads", &turbo::set_threads, py::arg("n"));
   turbo::add_kernels(m);
+  turbo::add_memory(m);
 }

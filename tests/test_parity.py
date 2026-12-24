@@ -552,3 +552,96 @@ def test_bincount_largest(dtype):
     x[7] = np.iinfo(dtype).max
     assert turbonum._core.bincount(x, 0) is None
     assert turbonum._core.bincount(np.zeros(200_000, dtype=dtype), 0) is not None
+
+
+def test_memory_is_reused():
+    """Kept blocks: contents, zeros, growth, and arrays that outlive uninstall."""
+    kept = turbonum._core.kept_memory
+    turbonum.install()
+    a = np.full(500_000, 7.0)
+    place = a.ctypes.data
+    del a
+    assert kept() >= 4_000_000
+    b = np.zeros(500_000)
+    assert b.ctypes.data == place and not b.any()
+    assert np.empty(300_001).ctypes.data % 64 == 0
+    c = np.arange(500_000.0)
+    c.resize(700_000, refcheck=False)
+    assert np.array_equal(c[:500_000], np.arange(500_000.0)) and not c[500_000:].any()
+    c.resize(1000, refcheck=False)
+    assert np.array_equal(c, np.arange(1000.0))
+    d = np.arange(1000.0)
+    d.resize(200_000, refcheck=False)
+    assert np.array_equal(d[:1000], np.arange(1000.0)) and not d[1000:].any()
+    view = b[10:20]
+    del b
+    turbonum.uninstall()
+    assert kept() == 0 and not view.any()
+    e = np.ones(500_000)  # numpy's own memory again
+    turbonum.install()
+    del e, view, c, d
+    turbonum.uninstall()
+    assert kept() == 0
+
+
+def test_memory_limit():
+    turbonum.install(keep=10_000_000)
+    for _ in range(3):
+        arrays = [np.ones(400_000 + i * 1000) for i in range(6)]
+        del arrays
+        assert 0 < turbonum._core.kept_memory() <= 10_000_000
+    np.ones(4_000_000)  # larger than all that may be kept
+    assert turbonum._core.kept_memory() <= 10_000_000
+    turbonum.uninstall()
+    turbonum.install(keep=0)
+    np.ones(400_000)
+    assert turbonum._core.kept_memory() == 0
+
+
+def test_memory_from_many_threads():
+    turbonum.install()
+    bad = []
+
+    def work(k):
+        for i in range(150):
+            a = np.full(40_000 + 5_000 * (i % 7), k, dtype=float)
+            b = a + 1
+            if a.min() != k or a.max() != k or b.min() != k + 1 or b.max() != k + 1:
+                bad.append((k, i))
+
+    jobs = [threading.Thread(target=work, args=(k,)) for k in range(6)]
+    [j.start() for j in jobs]
+    [j.join() for j in jobs]
+    assert not bad
+
+
+def test_memory_is_shared():
+    kept, first, second = turbonum._core.kept_memory, turbonum.memory.keep(8 << 20), turbonum.memory.keep(64 << 20)
+    np.ones(4 << 20)
+    assert kept() == 32 << 20
+    second()
+    second()
+    np.ones(1 << 19)
+    assert 0 < kept() <= 8 << 20
+    first()
+    assert kept() == 0
+
+
+def test_zeros_from_many_threads():
+    """Zeroing shares the pool with ufuncs that run in other threads."""
+    turbonum.install()
+    bad = []
+
+    def work(k):
+        for i in range(60):
+            a = np.zeros(400_000 + 1000 * (i % 3))
+            if a.any():
+                bad.append((k, i))
+            a += k + 1
+            if (np.exp(a[:200_000]) != np.exp(a[0])).any():
+                bad.append((k, -i))
+
+    jobs = [threading.Thread(target=work, args=(k,)) for k in range(5)]
+    [j.start() for j in jobs]
+    [j.join(60) for j in jobs]
+    assert not bad and not any(j.is_alive() for j in jobs)
