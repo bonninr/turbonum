@@ -23,7 +23,10 @@ def _values(dtype):
 
 
 @pytest.fixture(autouse=True)
-def _clean():
+def _clean(monkeypatch):
+    # Kernels take shorter arrays here than they pay for, which keeps the tests short.
+    monkeypatch.setattr(turbonum.kernels, "MIN_BYTES", 1)
+    monkeypatch.setattr(turbonum.kernels, "MIN_PLACES", 1)
     turbonum.uninstall()
     turbonum.set_threads(4)
     yield
@@ -180,3 +183,354 @@ def test_loops_are_replaced():
     for name, grain in turbonum.UFUNCS.items():
         assert turbonum.parallelize(getattr(np, name), grain), name
         assert turbonum.restore(getattr(np, name)), name
+
+
+# Long 1-D arrays, which have kernels of their own.
+LONG = 140_003
+
+
+def _long_cases(dtype):
+    dtype = np.dtype(dtype)
+    r = np.random.default_rng(1)
+    if dtype.kind == "f":
+        x = r.normal(size=LONG).astype(dtype)
+        some = r.integers(0, LONG, 500)
+    else:
+        info = np.iinfo(dtype)
+        x = r.integers(info.min, info.max, LONG, dtype=dtype, endpoint=True)
+    cases = {
+        "random": x,
+        "distinct": r.permutation(LONG).astype(dtype),
+        "few": r.integers(0, 50, LONG).astype(dtype),
+        "many_ties": r.integers(0, 30_000, LONG).astype(dtype),
+        "one_value_often": np.where(r.random(LONG) < 0.6, dtype.type(7), x),
+        "equal": np.full(LONG, 3, dtype),
+        "sorted": np.sort(x),
+        "reversed": np.sort(x)[::-1].copy(),
+        "swapped_pair": _swapped(np.arange(LONG).astype(dtype)),
+        "outlier": _outlier(r.integers(0, 90_000, LONG).astype(dtype)),
+        "threshold": x[: 1 << 16].copy(),
+        "below": x[: (1 << 16) - 1].copy(),
+        "one": x[:1].copy(),
+        "empty": x[:0].copy(),
+        "view": x[::-1],
+        "strided": np.repeat(x, 2)[::2],
+        "big_endian": x.astype(dtype.newbyteorder(">")),
+        "table": x[:140_000].reshape(350, 400).copy(),
+        "fortran": np.asfortranarray(x[:140_000].reshape(350, 400)),
+        "column": x[:, None].copy(),
+        "unaligned": np.frombuffer(b"\0" + x.tobytes(), dtype=np.uint8)[1:].view(dtype),
+    }
+    if dtype.kind == "f":
+
+        def put(*values):
+            y = x.copy()
+            y[some] = np.resize(np.array(values, dtype), len(some))
+            return y
+
+        limits = np.finfo(dtype)
+        odd_nan = np.array([0x7FF8000000000123 if dtype.itemsize == 8 else 0x7FC00123], f"u{dtype.itemsize}").view(dtype)[0]
+        few = cases["few"]
+        cases |= {
+            "nan": put(np.nan),
+            "one_nan": np.where(np.arange(LONG) == 77, dtype.type(np.nan), cases["distinct"]),
+            "minus_nan": put(-np.nan),
+            "nan_payload": put(odd_nan),
+            "nans": put(np.nan, -np.nan, odd_nan),
+            "all_nan": np.full(LONG, np.nan, dtype),
+            "few_nan": np.where(few == 9, dtype.type(-np.nan), few),
+            "sorted_nan": np.sort(put(np.nan)),
+            "inf": put(np.inf, -np.inf),
+            "half_inf": np.where(few < 25, dtype.type(-np.inf), dtype.type(np.inf)),
+            "minus_zero": put(-0.0),
+            "plus_zero": put(0.0),
+            "zeros": put(0.0, -0.0),
+            "only_zeros": np.where(few < 25, dtype.type(0.0), dtype.type(-0.0)),
+            "few_minus_zero": np.where(few == 0, dtype.type(-0.0), few),
+            "limits": put(limits.max, limits.min, limits.tiny, limits.smallest_subnormal, -limits.smallest_subnormal),
+            "all_special": put(np.nan, 0.0, -0.0, np.inf, -np.inf),
+        }
+    else:
+        y = x.copy()
+        y[r.integers(0, LONG, 500)] = info.max
+        y[r.integers(0, LONG, 500)] = info.min
+        cases["limits"] = y
+    return cases
+
+
+def _swapped(x):
+    x[[5, 70_000]] = x[[70_000, 5]]
+    return x
+
+
+def _outlier(x):
+    x[1234] = np.finfo(x.dtype).max if x.dtype.kind == "f" else np.iinfo(x.dtype).max
+    return x
+
+
+LONG_CALLS = {
+    "sort": lambda x: np.sort(x),
+    "sort_stable": lambda x: np.sort(x, kind="stable"),
+    "sort_heap": lambda x: np.sort(x, kind="heapsort"),
+    "sort_flat": lambda x: np.sort(x, axis=None),
+    "sort_axis": lambda x: np.sort(x, 0),
+    "argsort": lambda x: np.argsort(x),
+    "argsort_stable": lambda x: np.argsort(x, kind="stable"),
+    "argsort_stable_flag": lambda x: np.argsort(x, axis=None, stable=True),
+    "median": lambda x: np.median(x),
+    "median_axis": lambda x: np.median(x, axis=0),
+    "median_keep": lambda x: np.median(x, axis=None, keepdims=True),
+    "nanmedian": lambda x: np.nanmedian(x),
+    "nanmedian_axis": lambda x: np.nanmedian(x, axis=-1),
+    "percentile": lambda x: np.percentile(x, 37.7),
+    "percentile_int": lambda x: np.percentile(x, 50),
+    "percentile_list": lambda x: np.percentile(x, [0, 1, 25, 50, 99.9, 100]),
+    "percentile_rows": lambda x: np.percentile(x, 30, axis=-1),
+    "quantile_table": lambda x: np.quantile(x, [[0.1, 0.2], [0.9, 1.0]]),
+    "quantile_f4": lambda x: np.quantile(x, np.float32(0.3)),
+    "quantile_rows": lambda x: np.quantile(x, [0.1, 0.5, 1], axis=-1),
+    "quantile_rows_table": lambda x: np.quantile(x, [[0.1, 0.5]], axis=-1, method="hazen"),
+    "quantile_keep": lambda x: np.quantile(x, 0.3, keepdims=True),
+    "quantile_empty": lambda x: np.quantile(x, []),
+    "unique": lambda x: np.unique(x),
+    "unique_index": lambda x: np.unique(x, return_index=True),
+    "unique_inverse": lambda x: np.unique(x, return_inverse=True),
+    "unique_counts": lambda x: np.unique(x, return_counts=True),
+    "unique_all": lambda x: np.unique(x, True, True, True),
+    "unique_nan": lambda x: np.unique(x, return_index=True, return_counts=True, equal_nan=False),
+    "unique_values_nan": lambda x: np.unique(x, equal_nan=False),
+    "unique_axis": lambda x: np.unique(x, axis=0, return_inverse=True) if x.ndim == 1 else None,
+    "isin": lambda x: np.isin(x, x.ravel()[:3000]),
+    "isin_not": lambda x: np.isin(x, x.ravel()[::3], invert=True),
+    "isin_sort": lambda x: np.isin(x, x.ravel()[:500], kind="sort"),
+    "isin_list": lambda x: np.isin(x, [1, 2, 7]),
+    "isin_floats": lambda x: np.isin(x, [1.0, float("nan"), -0.0, float("inf")]),
+    "isin_none": lambda x: np.isin(x, x.ravel()[:0]),
+    "isin_table": lambda x: np.isin(x, x.ravel()[:5], kind="table"),
+    "isin_assumed": lambda x: np.isin(x, x.ravel()[:5000], assume_unique=True),
+    "nonzero": lambda x: np.nonzero(x),
+    "nonzero_bool": lambda x: np.nonzero(x > 1),
+    "flatnonzero": lambda x: np.flatnonzero(x > 1),
+    "where_places": lambda x: np.where(x > 1),
+    "where": lambda x: np.where(x > 1, x, x[::-1].copy()),
+    "where_scalar": lambda x: np.where(x > 1, x, 0),
+    "where_mixed": lambda x: np.where(x > 1, x, x.astype("f4")),
+    "where_number": lambda x: np.where(x, x, x),
+    "cumsum": lambda x: np.cumsum(x),
+    "cumsum_axis": lambda x: np.cumsum(x, axis=0),
+    "cumsum_type": lambda x: np.cumsum(x, dtype="f4"),
+    "bincount": lambda x: np.bincount(x),
+    "bincount_least": lambda x: np.bincount(x, minlength=500),
+    "bincount_weights": lambda x: np.bincount(x, weights=x),
+}
+HUGE_COUNTS = {"outlier", "limits", "random", "sorted", "reversed", "threshold", "below", "one", "view", "strided",
+               "one_value_often", "big_endian", "unaligned"}
+METHODS = """inverted_cdf averaged_inverted_cdf closest_observation interpolated_inverted_cdf hazen weibull linear
+    median_unbiased normal_unbiased lower higher midpoint nearest""".split()
+
+
+def same(expected, found, where):
+    assert type(expected) is type(found), where
+    if isinstance(expected, tuple):
+        assert len(expected) == len(found), where
+        for a, b in zip(expected, found):
+            same(a, b, where)
+    elif isinstance(expected, (np.ndarray, np.generic)):
+        assert expected.dtype == found.dtype and expected.shape == found.shape, where
+        assert expected.tobytes() == found.tobytes(), where
+    else:
+        assert expected == found, where
+
+
+def compare(f, where):
+    turbonum.uninstall()
+    expected = outcome(f)
+    turbonum.install()
+    found = outcome(f)
+    assert expected[1] == found[1], where
+    same(expected[0], found[0], where)
+
+
+@pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "i4", "u8", "u4"])
+@pytest.mark.parametrize("name", LONG_CALLS)
+def test_long(name, dtype):
+    for case, x in _cases(dtype).items():
+        if name.startswith("bincount") and case in HUGE_COUNTS:
+            continue  # numpy would take memory for the highest number
+        before = x.tobytes()
+        compare(lambda: LONG_CALLS[name](x), case)
+        assert x.tobytes() == before
+
+
+_kept = {}
+
+
+def _cases(dtype):
+    if dtype not in _kept:
+        _kept[dtype] = _long_cases(dtype)
+    return _kept[dtype]
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_quantile_methods(method):
+    for dtype in ("f8", "f4", "i8", "i4"):
+        for case in ("random", "few", "inf" if dtype[0] == "f" else "limits", "table"):
+            x = _cases(dtype)[case]
+            compare(lambda: np.quantile(x, [0, 0.013, 0.5, 0.77, 1], method=method), (dtype, case))
+            compare(lambda: np.percentile(x, 12.5, method=method), (dtype, case))
+
+
+WRONG = {
+    "sort_kind": lambda x: np.sort(x, kind="fast"),
+    "sort_axis": lambda x: np.sort(x, axis=1),
+    "sort_both": lambda x: np.sort(x, kind="stable", stable=True),
+    "sort_order": lambda x: np.sort(x, order="a"),
+    "sort_nothing": lambda x: np.sort(),
+    "argsort_word": lambda x: np.argsort(x, fast=True),
+    "median_axis": lambda x: np.median(x, axis=3),
+    "percentile_range": lambda x: np.percentile(x, 101),
+    "percentile_nan": lambda x: np.percentile(x, np.nan),
+    "percentile_nothing": lambda x: np.percentile(x),
+    "quantile_method": lambda x: np.quantile(x, 0.5, method="best"),
+    "quantile_text": lambda x: np.quantile(x, "a"),
+    "quantile_deep": lambda x: np.quantile(x, [[[0.5]]]),
+    "quantile_weights": lambda x: np.quantile(x, 0.5, weights=np.abs(x), method="inverted_cdf"),
+    "unique_word": lambda x: np.unique(x, return_all=True),
+    "unique_axis": lambda x: np.unique(x, axis=2),
+    "isin_kind": lambda x: np.isin(x, x[:9], kind="fast"),
+    "isin_table": lambda x: np.isin(x, x[:9], kind="table"),
+    "isin_set": lambda x: np.isin(x, {1, 2}),
+    "bincount_type": lambda x: np.bincount(x),
+    "bincount_minus": lambda x: np.bincount(np.arange(LONG) - 1),
+    "bincount_least": lambda x: np.bincount(np.arange(LONG), minlength=-1),
+    "where_two": lambda x: np.where(x > 0, x),
+    "where_shape": lambda x: np.where(x > 0, x, x[:-1]),
+    "nonzero_nothing": lambda x: np.nonzero(),
+    "interp_nothing": lambda x: np.interp(x),
+    "searchsorted_side": lambda x: np.searchsorted(np.arange(9.0), x, side="up"),
+    "cumsum_axis": lambda x: np.cumsum(x.astype("i8"), axis=1),
+    "median_raises": lambda x: _median_of_infinities(x),
+}
+
+
+def _median_of_infinities(x):
+    with np.errstate(all="raise"):
+        return np.median(np.where(np.arange(140_000) % 2, np.inf, -np.inf))
+
+
+@pytest.mark.parametrize("name", WRONG)
+def test_wrong_arguments(name):
+    x = _cases("f8")["random"]
+    compare(lambda: WRONG[name](x), name)
+
+
+KEPT_BY_NUMPY = {
+    "out": lambda x: (lambda out: (np.median(x, out=out), out)[1])(np.zeros(())),
+    "out_rows": lambda x: (lambda out: (np.cumsum(x, out=out), out)[1])(np.zeros(len(x))),
+    "overwrite": lambda x: np.median(x.copy(), overwrite_input=True),
+    "matrix": lambda x: np.asarray(np.sort(np.asmatrix(x))),
+    "masked": lambda x: np.asarray(np.unique(np.ma.masked_array(x, x > 1))),
+    "record": lambda x: np.sort(np.rec.fromarrays([x[:70_000]], names="a")),
+    "objects": lambda x: np.unique(x[:70_000].astype(object)).astype("f8"),
+    "complex": lambda x: np.sort(x + 1j),
+    "halves": lambda x: np.median(x.astype("f2")),
+    "long_double": lambda x: np.sort(x.astype(np.longdouble)),
+    "dates": lambda x: np.sort((x * 1000).astype("i8").view("M8[s]")),
+    "bytes": lambda x: np.argsort(x.astype("i1"), kind="stable"),
+    "descending": lambda x: np.sort(x, descending=True),
+    "unsorted": lambda x: np.sort(np.unique(x, sorted=False)),
+}
+
+
+@pytest.mark.parametrize("name", KEPT_BY_NUMPY)
+def test_kept_by_numpy(name):
+    x = _cases("f8")["random"]
+    compare(lambda: KEPT_BY_NUMPY[name](x), name)
+
+
+class Watched:
+    """turbonum._core that notes which kernels gave a result."""
+
+    def __init__(self, core):
+        self.core, self.used = core, []
+
+    def __getattr__(self, name):
+        found = getattr(self.core, name)
+        if name == "threads":
+            return found
+
+        def call(*args):
+            result = found(*args)
+            if result is not None:
+                self.used.append(name)
+            return result
+
+        return call
+
+
+KERNELS = {
+    **dict.fromkeys("sort sort_stable sort_flat sort_axis".split(), "sort"),
+    **dict.fromkeys("argsort argsort_stable argsort_stable_flag".split(), "argsort"),
+    **dict.fromkeys("""median median_axis median_keep nanmedian percentile percentile_int percentile_list
+        quantile_table quantile_f4 quantile_keep""".split(), "select"),
+    **dict.fromkeys("unique unique_index unique_inverse unique_counts unique_all unique_nan".split(), "unique"),
+    **dict.fromkeys("isin isin_not isin_sort isin_list".split(), "isin"),
+    **dict.fromkeys("nonzero nonzero_bool flatnonzero where_places".split(), "nonzero"),
+    "where": "choose",
+    "cumsum": "cumsum",
+    "bincount": "bincount",
+}
+
+
+@pytest.mark.parametrize("name", KERNELS)
+def test_kernels_run(name, monkeypatch):
+    for dtype in ("i8",) if name in ("cumsum", "bincount") else ("f8", "f4", "i8", "i4", "u8", "u4"):
+        if (name, dtype[0]) in {("isin_list", "f"), ("isin_list", "u")} or (name, dtype) == ("isin_list", "i4"):
+            continue  # a list of integers is int64
+        for case in ("few",) if name == "bincount" else ("distinct", "threshold", "below"):
+            x = _cases(dtype)[case]
+            if name == "argsort" and case == "threshold":
+                x = _cases(dtype)["distinct"][: len(x)].copy()
+            watched = Watched(turbonum._core)
+            turbonum.install()
+            with monkeypatch.context() as patch:
+                patch.setattr(turbonum.kernels, "_core", watched)
+                LONG_CALLS[name](x)
+            assert (KERNELS[name] in watched.used) == (case != "below"), (dtype, case)
+
+
+def test_quantiles_of_rows_are_split(monkeypatch):
+    x = _cases("f8")["table"]
+    turbonum.install()
+    assert splits(monkeypatch, turbonum, lambda: np.quantile(x, [0.1, 0.5], axis=1)) == 1
+
+
+@pytest.mark.parametrize("threads", [1, 2, 3, 4])
+def test_thread_counts(threads):
+    x = np.random.default_rng(2).integers(0, 200_000, 300_007)
+    turbonum.set_threads(threads)
+    for name in ("sort", "argsort_stable", "percentile_list", "unique_all", "isin", "nonzero", "cumsum", "bincount"):
+        compare(lambda: LONG_CALLS[name](x), name)
+
+
+def test_kernels_from_many_callers():
+    x = _cases("f8")["random"]
+    expected = np.argsort(x, kind="stable").tobytes()
+    turbonum.install()
+    found = []
+    jobs = [threading.Thread(target=lambda: found.append(np.argsort(x, kind="stable").tobytes())) for _ in range(12)]
+    [j.start() for j in jobs]
+    [j.join() for j in jobs]
+    assert found == [expected] * 12
+
+
+def test_long_identity():
+    before = {name: getattr(np, name) for name in turbonum.FUNCTIONS}
+    turbonum.install()
+    for name, original in before.items():
+        replaced = getattr(np, name)
+        assert replaced is not original and replaced.__wrapped__ is original
+        assert replaced.__name__ == original.__name__ and replaced.__doc__ == original.__doc__
+        assert pickle.loads(pickle.dumps(replaced)) is replaced
+    turbonum.uninstall()
+    assert all(getattr(np, name) is original for name, original in before.items())
