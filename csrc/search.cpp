@@ -2,6 +2,8 @@
 // two places in memory, not one for every halving of the array.
 #include "search.h"
 
+#include <cmath>
+
 #include "stream.h"
 
 #if defined(_M_X64) || defined(__x86_64__)
@@ -181,6 +183,16 @@ bool search(const T* grid, i64 m, const T* v, i64 n, bool right, i64* out) {
   return true;
 }
 
+namespace {
+
+// a * b + c, rounded once or twice.
+template <bool kOnce>
+inline double add_product(double a, double b, double c) {
+  if constexpr (kOnce) return std::fma(a, b, c);
+  else return a * b + c;
+}
+
+template <bool kOnce>
 bool interpolate(const double* at, const double* value, i64 m, const double* x, i64 n, double low, double high, double* out) {
   if (m < 2 || m >= i64{1} << 31 || !in_order(at, m)) return false;
   const Cells<double> cells(at, m);
@@ -204,7 +216,7 @@ bool interpolate(const double* at, const double* value, i64 m, const double* x, 
         const auto place = [&](i64 k, i64 count) {
           const i64 j = std::max<i64>(count, 1) - 1;
           const double v = from[k];
-          double y = p[j].slope * (v - p[j].x) + p[j].y;
+          double y = add_product<kOnce>(p[j].slope, v - p[j].x, p[j].y);
           y = v == p[j].x ? p[j].y : y;
           y = v < first ? low : y;
           y = v > last ? high : y;
@@ -212,7 +224,7 @@ bool interpolate(const double* at, const double* value, i64 m, const double* x, 
             if (v != v) {
               y = v;
             } else if (v >= first && v <= last && v != p[j].x) {  // from the other end, as numpy tries it
-              y = p[j].slope * (v - p[j + 1].x) + p[j + 1].y;
+              y = add_product<kOnce>(p[j].slope, v - p[j + 1].x, p[j + 1].y);
               if (y != y && p[j].y == p[j + 1].y) y = p[j].y;
             }
           }
@@ -223,6 +235,12 @@ bool interpolate(const double* at, const double* value, i64 m, const double* x, 
     });
   });
   return true;
+}
+
+}  // namespace
+
+bool interpolate(const double* at, const double* value, i64 m, const double* x, i64 n, double low, double high, bool once, double* out) {
+  return once ? interpolate<true>(at, value, m, x, n, low, high, out) : interpolate<false>(at, value, m, x, n, low, high, out);
 }
 
 #define TURBO_INSTANTIATE(T) template bool search<T>(const T*, i64, const T*, i64, bool, i64*);

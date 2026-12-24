@@ -285,11 +285,11 @@ py::object search_array(const py::array& grid, const py::array& a, bool right) {
   });
 }
 
-py::object interp_array(const py::array& x, const py::array& at, const py::array& value, double low, double high) {
+py::object interp_array(const py::array& x, const py::array& at, const py::array& value, double low, double high, bool once) {
   py::array out = fresh(NPY_DOUBLE, x.size());
   const double *v = data<double>(x), *p = data<double>(at), *f = data<double>(value);
   double* to = target<double>(out);
-  if (!without_gil([&, m = at.size(), n = x.size()] { return interpolate(p, f, m, v, n, low, high, to); })) return py::none();
+  if (!without_gil([&, m = at.size(), n = x.size()] { return interpolate(p, f, m, v, n, low, high, once, to); })) return py::none();
   return out;
 }
 
@@ -330,7 +330,8 @@ void add_kernels(py::module_& m) {
   m.def("choose", &choose_array);
   m.def("cumsum", &cumsum_array);
   m.def("search", &search_array, py::arg("grid"), py::arg("a"), py::arg("right"));
-  m.def("interp", &interp_array, py::arg("x"), py::arg("at"), py::arg("value"), py::arg("low"), py::arg("high"));
+  m.def("interp", &interp_array, py::arg("x"), py::arg("at"), py::arg("value"), py::arg("low"), py::arg("high"),
+        py::arg("once"));
 }
 
 }  // namespace turbo

@@ -7,6 +7,8 @@ original then runs and reports what is wrong itself.
 """
 from __future__ import annotations
 
+import functools
+
 import numpy as np
 
 from . import _core, split
@@ -240,14 +242,30 @@ def nanmedian(original, a, axis=None):
 _median = np.median
 
 
+@functools.cache
+def _rounds_once(original):
+    """Whether numpy's interp rounds a * b + c once, which is up to its compiler; None if the kernel gives neither."""
+    x, xp = np.linspace(0, 1, 2003), np.linspace(0, 1, 98)
+    fp = np.sin(xp * 9)
+    expected = original(x, xp, fp).tobytes()
+    for once in (False, True):
+        found = _core.interp(x, xp, fp, float(fp[0]), float(fp[-1]), once)
+        if found is not None and found.tobytes() == expected:
+            return once
+    return None
+
+
 def interp(original, x, xp, fp, left=None, right=None, period=None):
     if not all(map(_plain, (x, xp, fp))) or x.size < MIN_ITEMS or not xp.ndim == fp.ndim == 1 or period is not None:
         return None
     if not 1 < len(xp) == len(fp) <= MOST_POINTS * x.size or _core.threads() < 2 or split.in_worker():
         return None
+    once = _rounds_once(original)
+    if once is None:
+        return None
     at, xp, fp = (np.require(a, np.float64, "CA") for a in (x, xp, fp))
     ends = (float(fp[0] if left is None else left), float(fp[-1] if right is None else right))
-    found = _core.interp(at, xp, fp, *ends)  # None if xp is not in order: numpy's search then depends on the item before
+    found = _core.interp(at, xp, fp, *ends, once)  # None if xp is not in order: numpy's search then depends on the item before
     return None if found is None else found.reshape(x.shape)
 
 

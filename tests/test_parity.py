@@ -1,4 +1,5 @@
 """Every accelerated call against numpy itself, bit for bit."""
+import math
 import os
 import pickle
 import subprocess
@@ -332,7 +333,8 @@ def same(expected, found, where):
         if expected.dtype.char in "gG":  # some of its bytes are never written
             assert np.array_equal(expected, found, equal_nan=True), where
         else:
-            assert expected.tobytes() == found.tobytes(), where
+            alike = expected.tobytes() == found.tobytes()  # compared here: pytest would take minutes to show how they differ
+            assert alike, f"{where}: {np.sum(expected != found)} of {expected.size} values differ"
     else:
         assert expected == found, where
 
@@ -904,6 +906,7 @@ def test_places_in_rows(dtype):
 
 
 def test_row_kernels_run(monkeypatch):
+    turbonum.kernels._rounds_once(np.interp)  # tries the kernel itself
     watched = Watched(turbonum._core)
     turbonum.install()
     monkeypatch.setattr(turbonum.kernels, "_core", watched)
@@ -989,3 +992,14 @@ def test_math_kernels_run():
         pytest.skip("for AVX2")
     turbonum.install()
     assert {"fmod", "remainder", "floor_divide"} <= set(turbonum._core.math_kernels())
+
+
+@pytest.mark.skipif(not hasattr(math, "fma"), reason="needs Python 3.13")
+def test_interp_rounds_once():
+    """The way of compilers that make one operation of a product and a sum."""
+    x, grid = rng.random(5000), np.linspace(0, 1, 98)
+    value = np.sin(grid * 9)
+    j = np.searchsorted(grid, x, "right") - 1
+    slope = (value[j + 1] - value[j]) / (grid[j + 1] - grid[j])
+    expected = [math.fma(s, a, b) for s, a, b in zip(slope.tolist(), (x - grid[j]).tolist(), value[j].tolist())]
+    assert turbonum._core.interp(x, grid, value, 0.0, 0.0, True).tolist() == expected
