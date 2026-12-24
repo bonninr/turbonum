@@ -17,6 +17,11 @@ namespace avx2_math {
 MathLoop find(Math f);
 }
 #endif
+#ifdef TURBO_MATH_SSE4
+namespace sse4_math {
+MathLoop find(Math f);
+}
+#endif
 #ifdef TURBO_MATH_NEON
 namespace neon_math {
 MathLoop find(Math f);
@@ -43,6 +48,9 @@ MathLoop math_loop([[maybe_unused]] Math f) {
 #ifdef TURBO_MATH_AVX2
   if (vector_code_any() && !(wanted && (std::strcmp(wanted, "basic") == 0 || std::strcmp(wanted, "sse4") == 0)))
     return f == Math::exp ? &vector_exp : avx2_math::find(f);
+#endif
+#ifdef TURBO_MATH_SSE4
+  if (!(wanted && std::strcmp(wanted, "basic") == 0) && __builtin_cpu_supports("sse4.2")) return sse4_math::find(f);
 #endif
 #ifdef TURBO_MATH_NEON
   if (wanted && std::strcmp(wanted, "neon") == 0) return neon_math::find(f);

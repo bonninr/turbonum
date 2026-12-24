@@ -1,9 +1,14 @@
 // Included by math_*.cpp, which define for vectors V of kLanes doubles:
 //   fma(a, b, c) = a * b + c, fnma(a, b, c) = c - a * b, rounded once,
 //   divided(a, b), whole(x) = x without its fraction, bits(M) = the signs, one bit for each number,
-//   guess(a, b) = a / b to 10 bits or more.
+//   guess(a, b) = a / b to 10 bits or more,
+//   rest(a, b, c) = c - a * b where a double holds it: c a number of [0, 2^500), a whole and at most
+//   c / b, but for its rounding.
+// Without FMA (TURBO_MATH_NO_FMA) there are only divided, whole, bits and rest, and what needs no more.
 #include "math.h"
+#ifndef TURBO_MATH_NO_FMA
 #include "math_tables.h"
+#endif
 
 namespace turbo {
 namespace TURBO_MATH {
@@ -25,6 +30,7 @@ INLINE M below(V x, double limit) { return (M)x < (M)all(limit); }
 INLINE V size(V x) { return (V)((M)x & INT64_MAX); }
 INLINE V signed_as(V x, V sign) { return (V)(((M)x & INT64_MAX) | ((M)sign & INT64_MIN)); }
 
+#ifndef TURBO_MATH_NO_FMA
 // The rows of a table with four or two numbers each, turned round.
 struct Four {
   V a, b, c, d;
@@ -219,6 +225,7 @@ struct Pow {
     return (V)((M)z + (f.power << 52));
   }
 };
+#endif  // TURBO_MATH_NO_FMA
 
 // |x| = q |y| + r with a whole q and 0 <= r < |y|, both exact.
 struct Divided {
@@ -230,7 +237,7 @@ INLINE Divided divide(V x, V y) {
   M beyond = (below(a, 0x1p-500) & (M)((M)a != 0)) | ~below(a, 0x1p500) | below(b, 0x1p-500) | ~below(b, 0x1p500);
   const V up = (V)((M)a & ~beyond), down = (V)(((M)b & ~beyond) | ((M)all(1) & beyond)), ratio = divided(up, down);
   beyond |= ~(M)(ratio < 0x1p50);
-  const V q = whole((V)((M)ratio & ~beyond)), r = fnma(q, down, up);
+  const V q = whole((V)((M)ratio & ~beyond)), r = rest(q, down, up);
   const M over = (M)(r < 0);  // the ratio was rounded up to a whole number
   return {q - (V)(over & (M)all(1)), r + (V)(over & (M)down), beyond};
 }
@@ -289,8 +296,13 @@ int loop(const double* x, const double* y, int n, double* out, int* open) {
 }  // namespace
 
 MathLoop find(Math f) {
+#ifdef TURBO_MATH_NO_FMA
+  static constexpr MathLoop kAll[] = {&loop<Fmod>, &loop<Remainder>, &loop<FloorDivide>};
+  return f < Math::fmod ? nullptr : kAll[static_cast<int>(f) - static_cast<int>(Math::fmod)];
+#else
   static constexpr MathLoop kAll[] = {&loop<Exp>, &loop<Log>, &loop<Sine<0>>, &loop<Sine<64>>, &loop<Arctan>, &loop<Pow>, &loop<Arctan2>, &loop<Fmod>, &loop<Remainder>, &loop<FloorDivide>};
   return kAll[static_cast<int>(f)];
+#endif
 }
 
 }  // namespace TURBO_MATH

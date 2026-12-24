@@ -67,15 +67,17 @@ Speed-up over numpy 2.5.5, 2,000,000 values, 24 threads on a 12-core Ryzen 9 590
 | sort, 1000 items | 5.65 | 3.67 | 1.54x |
 | geometric mean of 44 cases | | | **17.37x** |
 
+On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the same 44 cases with 1,000,000 values reach **3.44x**. Highest: `unique` with the inverse 39.2x, `isin` 24.1x. Lowest: `exp` of 1000 items 1.00x, `sort` of 1000 items 1.11x, `nonzero` 1.17x, `x * 2.5 + y` 1.20x.
+
 ## How it works
 
 numpy has an official call to replace one of the inner loops of a ufunc (`PyUFunc_ReplaceLoopBySignature`). turbonum puts a loop there that cuts long inputs into pieces and hands them to numpy's own loop on several threads. `np.exp` stays the same object.
 
 Rules that keep results identical:
 
-- numpy's code computes every floating-point value; turbonum decides which thread runs it. The kernels compare, count and move values. The exceptions follow, all for float64 on processors with AVX2 and FMA.
+- numpy's code computes every floating-point value; turbonum decides which thread runs it. The kernels compare, count and move values. The exceptions follow, all for float64: `fmod`, `remainder` and `floor_divide` on processors with SSE4.2, the others with AVX2 and FMA.
 - `exp`, `log`, `sin`, `cos`, `arctan`, `power` and `arctan2` with glibc 2.29 or later: turbonum computes the value with some 60 bits. The C library errs by less than 0.57 units in the last place, so wherever the exact value is further than that from the middle between two floating-point numbers, both round to the same one. The other places, 4 to 14 %, go to numpy's own loop, as do infinities, NaN and very large or small numbers.
-- `fmod`, `remainder` and `floor_divide` are exact: the quotient and the rest come from one division and a fused product.
+- `fmod`, `remainder` and `floor_divide` are exact: the quotient and the rest come from one division and an exact product.
 - Each of these kernels is compared with numpy's loop on 4096 values before its first use, and left out if a bit differs.
 - Sorting deals the values out to ranges that fit in a core's cache. Up to 4096 numbers of 64 bits that are spread out evenly enough get a cell each, by their place between the lowest and the highest.
 - `argsort` packs the key and the row into 64 bits, so a sort moves half as much memory.
@@ -86,6 +88,7 @@ Rules that keep results identical:
 - Reductions, accumulations and overlapping memory run in one piece.
 - Floating-point flags of all threads are merged, so `np.errstate` warnings and errors are unchanged.
 - Functions replaced at Python level run again in one piece when a piece raises or warns.
+- Work goes only to threads that exist: where the system gives fewer than asked for, or none, those there are do it all. A process made by fork starts threads of its own.
 - Results that do not fit in the last-level cache are computed a block at a time and written past it, which saves reading the memory they replace.
 - Small inputs, strided arrays, subclasses, other types, `out=` and unusual arguments go straight to numpy.
 
@@ -100,7 +103,7 @@ python -m pytest
 
 `TURBO_THREADS` or `turbonum.set_threads(n)` limits the threads.
 
-`TURBONUM_SIMD=basic` turns the loops for AVX2 off. The loops for SSE4.2 and for ARM64 (NEON) are untested and off: `TURBONUM_SIMD=sse4` or `TURBONUM_SIMD=neon` turns them on, and the presets `sse4`, `pi5`, `pi4` and `pi3` in `CMakePresets.json` compile everything for one processor.
+The processor decides between the loops for AVX2 and, on Linux and macOS, those for SSE4.2; `TURBONUM_SIMD=sse4` asks for the latter and `TURBONUM_SIMD=basic` for neither. The loops for ARM64 (NEON) are untested and off: `TURBONUM_SIMD=neon` turns them on. The presets `sse4`, `pi5`, `pi4` and `pi3` in `CMakePresets.json` compile everything for one processor.
 
 `tools/tables.py` writes the tables of the math functions, `csrc/math_tables.h`.
 

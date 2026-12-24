@@ -24,10 +24,10 @@ const Loops<T>& loops() {
 #ifdef TURBO_X86
     const char* wanted = std::getenv("TURBONUM_SIMD");
     const auto is = [&](const char* name) { return wanted && std::strcmp(wanted, name) == 0; };
-#ifdef __GNUC__
-    if (is("sse4") && __builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("popcnt")) return sse4_loops::table<T>();
-#endif
     if (!is("basic") && !is("sse4") && vector_code_any()) return avx2_loops::table<T>();
+#ifdef __GNUC__
+    if (!is("basic") && __builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("popcnt")) return sse4_loops::table<T>();
+#endif
 #endif
     return basic_loops::table<T>();
   }();

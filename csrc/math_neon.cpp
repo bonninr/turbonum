@@ -34,6 +34,7 @@ INLINE V fnma(V a, V b, V c) {
   const Pair x = apart(a), y = apart(b), z = apart(c);
   return together(vfmsq_f64(z.a, x.a, y.a), vfmsq_f64(z.b, x.b, y.b));
 }
+INLINE V rest(V a, V b, V c) { return fnma(a, b, c); }
 INLINE V divided(V a, V b) { return a / b; }
 INLINE V whole(V x) {
   const Pair p = apart(x);
