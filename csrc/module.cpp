@@ -35,12 +35,14 @@
 namespace {
 
 constexpr int kMaxArgs = 8, kMaxLoops = 1024;
+constexpr npy_intp kLeastMath = 8;  // numbers worth a kernel of math.h
 
 struct Loop {
   PyUFuncGenericFunction original = nullptr;
   const PyUFuncObject* ufunc = nullptr;  // with `index`, the loop this slot belongs to for good
   int index = 0, nin = 0, nargs = 0;
   std::atomic<npy_intp> grain{0};  // fewest elements worth a thread
+  std::atomic<npy_intp> least{0};  // of fewer than these numpy's loop does all, at once
   std::array<npy_intp, kMaxArgs> sizes{};
   turbo::MathLoop math = nullptr;  // gives the same values, but for the places it names
   turbo::Math math_kind = turbo::Math::count;
@@ -74,7 +76,7 @@ bool independent(const Loop& f, char** args, npy_intp n, const npy_intp* steps) 
 void run_piece(const Loop& f, char** args, npy_intp n, const npy_intp* steps, void* data) {
   constexpr npy_intp kItem = sizeof(double), kBlock = turbo::kMathBlock;
   const int o = f.nin;
-  bool fast = f.math && n >= 8 && steps[o] == kItem;
+  bool fast = f.math && n >= kLeastMath && steps[o] == kItem;
   for (int k = 0; k < o && fast; ++k) {
     const npy_intp size = steps[k] ? n * kItem : kItem;
     fast = steps[k] == kItem ? args[k] == args[o] || args[k] >= args[o] + size || args[o] >= args[k] + size
@@ -151,8 +153,8 @@ bool goes_past(const Loop& f, char** args, npy_intp n, const npy_intp* steps) {
 }
 
 void run_loop(const Loop& f, char** args, const npy_intp* dims, const npy_intp* steps, void* data) {
-  const npy_intp n = dims[0];
-  const npy_intp worth = n / f.grain.load(std::memory_order_relaxed);
+  const npy_intp n = dims[0], grain = f.grain.load(std::memory_order_relaxed);
+  const npy_intp worth = n - grain < grain ? 1 : n / grain;
   // More pieces than threads: a thread that shares its core takes fewer.
   const npy_intp tasks = worth < 2 || turbo::threads() < 2 ? 1 : std::min<npy_intp>(worth, 4 * turbo::threads());
   // numpy lets go of the GIL for long loops; a loop may want it to warn, so
@@ -185,7 +187,10 @@ void run_loop(const Loop& f, char** args, const npy_intp* dims, const npy_intp* 
 // has a function of its own.
 template <int I>
 void entry(char** args, const npy_intp* dims, const npy_intp* steps, void* data) {
-  run_loop(g_loops[I], args, dims, steps, data);
+  // A sum of short rows comes here for each row, where even a division would show.
+  const Loop& f = g_loops[I];
+  if (dims[0] < f.least.load(std::memory_order_relaxed)) f.original(args, dims, steps, data);
+  else run_loop(f, args, dims, steps, data);
 }
 
 template <int... I>
@@ -315,6 +320,7 @@ std::vector<int> parallelize(const py::object& ufunc, npy_intp grain) {
       continue;  // somebody else replaced it since
     }
     f.grain = grain;
+    f.least = f.math ? kLeastMath : grain;
     if (PyUFunc_ReplaceLoopBySignature(u, kEntries[static_cast<std::size_t>(slot)], types, nullptr) == 0)
       taken.push_back(slot);
   }
