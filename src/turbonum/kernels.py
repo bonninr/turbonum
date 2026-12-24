@@ -18,6 +18,7 @@ MIN_ITEMS = 1 << 17   # of an array, before its rows are shared out
 _TYPES = {np.dtype(c).num for c in "dfilqILQ"}  # C types: 'l' and 'q' may be the same size
 _BOOL = np.dtype(bool).num
 _COUNT = np.dtype(np.intp).num
+MOST_POINTS = 4       # to look among, for each item looked up: they are read once first
 
 
 def _solid(x) -> bool:
@@ -68,6 +69,10 @@ def sort(original, a, axis=-1, kind=None, *, stable=None):
 
 def argsort(original, a, axis=-1, kind=None, *, stable=None):
     if _has_rows(a, axis):
+        keep = _stable(kind, stable)
+        found = _core.argsort_rows(a, keep) if _long(a) and keep is not None else None
+        if found is not None:
+            return found
         return split.rows(lambda part: original(part, 1, kind, stable=stable), a)
     if not _long(a) or not _whole(a, axis):
         return None
@@ -141,6 +146,9 @@ class _Partitioned(np.ndarray):
     `partition` has a kernel look up the values at the places asked for, and
     reading those places gives them. The formula around it, its types and its
     warnings stay numpy's own code. Any other use raises.
+
+    For a matrix it stands for the matrix turned round: the rows of the source
+    are partitioned, and the places come first.
     """
 
     @classmethod
@@ -157,10 +165,13 @@ class _Partitioned(np.ndarray):
 
     def partition(self, kth, axis=-1, kind="introselect", order=None):
         kth = np.asarray(kth)
-        if self.ndim != 1 or kth.dtype.kind != "i" or order is not None:
+        if self.ndim > 2 or axis not in ((0,) if self.ndim == 2 else (0, -1)) or kth.dtype.kind != "i" or order is not None:
             raise _Numpys
-        self._places = np.array(sorted({int(k) + self.size * (k < 0) for k in kth.ravel()}), dtype=np.intp)
-        self._values = _core.select(self._source, self._places.tolist(), self._skip_nan)
+        self._places = np.array(sorted({int(k) + len(self) * (k < 0) for k in kth.ravel()}), dtype=np.intp)
+        if self.ndim == 2:
+            self._values = _core.select_rows(self._source, self._places.tolist())
+        else:
+            self._values = _core.select(self._source, self._places.tolist(), self._skip_nan)
         if self._values is None:
             raise _Numpys
 
@@ -168,7 +179,7 @@ class _Partitioned(np.ndarray):
         index = np.asarray(index)
         if index.dtype.kind != "i":
             raise _Numpys
-        index = np.where(index < 0, index + self.size, index)
+        index = np.where(index < 0, index + len(self), index)
         at = np.minimum(self._places.searchsorted(index), len(self._places) - 1)
         if (self._places[at] != index).any():
             raise _Numpys
@@ -176,6 +187,8 @@ class _Partitioned(np.ndarray):
 
     def __getitem__(self, key):
         first, *rest = key if type(key) is tuple else (key,)
+        if self.ndim == 2 and rest in ([Ellipsis], [slice(None)]):  # all rows
+            rest = []
         if type(first) is slice:
             if rest or first.step is not None:
                 raise _Numpys
@@ -183,13 +196,18 @@ class _Partitioned(np.ndarray):
         return self._values[(self._find(first), *rest)]
 
     def take(self, indices, axis=None, out=None, mode="raise"):
-        if out is not None or mode != "raise":
+        if out is not None or mode != "raise" or (self.ndim == 2 and axis != 0):
             raise _Numpys
-        return self._values.take(self._find(indices))
+        return self._values.take(self._find(indices), axis=axis)
 
 
 def median(original, a, axis=None, *, keepdims=False):
     if _has_rows(a, axis) and keepdims is False:
+        if _long(a):
+            try:
+                return original(_Partitioned.of(a, a.shape[::-1]), axis=0)
+            except _Numpys:
+                pass
         return split.rows(lambda part: original(part, axis=1), a)
     if not _large(a) or not _whole(a, axis):
         return None
@@ -199,6 +217,11 @@ def median(original, a, axis=None, *, keepdims=False):
 def quantile(original, a, q, axis=None, *, method="linear", keepdims=False):
     """np.quantile and np.percentile."""
     if _has_rows(a, axis) and keepdims is False:
+        if _long(a):
+            try:
+                return original(_Partitioned.of(a, a.shape[::-1]), q, axis=0, method=method)
+            except _Numpys:
+                pass
         parts = split.pieces(lambda lo, hi: original(a[lo:hi], q, axis=1, method=method), split.bounds(len(a)))
         # The quantiles come first in the shape, the rows last.
         return None if parts is None else np.concatenate(parts, axis=-1)
@@ -217,13 +240,25 @@ def nanmedian(original, a, axis=None):
 _median = np.median
 
 
-def interp(original, x, xp, fp, *args, **kwargs):
-    if not all(map(_plain, (x, xp, fp))) or x.ndim != 1 or x.size < MIN_ITEMS:
+def interp(original, x, xp, fp, left=None, right=None, period=None):
+    if not all(map(_plain, (x, xp, fp))) or x.size < MIN_ITEMS or not xp.ndim == fp.ndim == 1 or period is not None:
         return None
-    return split.rows(lambda part: original(part, xp, fp, *args, **kwargs), x)
+    if not 1 < len(xp) == len(fp) <= MOST_POINTS * x.size or _core.threads() < 2 or split.in_worker():
+        return None
+    at, xp, fp = (np.require(a, np.float64, "CA") for a in (x, xp, fp))
+    ends = (float(fp[0] if left is None else left), float(fp[-1] if right is None else right))
+    found = _core.interp(at, xp, fp, *ends)  # None if xp is not in order: numpy's search then depends on the item before
+    return None if found is None else found.reshape(x.shape)
 
 
-def searchsorted(original, a, v, *args, **kwargs):
-    if not _plain(a) or not _plain(v) or a.dtype != v.dtype or v.ndim != 1 or v.size < MIN_ITEMS:
+def searchsorted(original, a, v, side="left", sorter=None):
+    if not _plain(a) or not _plain(v) or a.dtype != v.dtype or a.ndim != 1 or v.size < MIN_ITEMS:
         return None
-    return split.rows(lambda part: original(a, part, *args, **kwargs), v)
+    if sorter is not None or side not in ("left", "right") or not 0 < a.size <= MOST_POINTS * v.size:
+        return None
+    if _long(v):
+        found = _core.search(np.require(a, requirements="CA"), v, side == "right")
+        return None if found is None else found.reshape(v.shape)
+    if v.ndim != 1 or not (a[1:] >= a[:-1]).all() or a[-1] != a[-1]:
+        return None
+    return split.rows(lambda part: original(a, part, side), v)

@@ -13,6 +13,7 @@
 #include "lookup.h"
 #include "order.h"
 #include "routed.h"
+#include "search.h"
 
 namespace turbo {
 namespace {
@@ -99,6 +100,34 @@ py::object argsort_array(const py::array& a, bool distinct) {
     i64* to = target<i64>(out);
     if (!without_gil([&, n = a.size()] { return argsort(v, n, distinct, to); })) return py::none();
     return out;
+  });
+}
+
+py::object argsort_matrix(const py::array& a, bool stable) {
+  return with_type(a, [&](auto zero) -> py::object {
+    using T = decltype(zero);
+    npy_intp dims[] = {static_cast<npy_intp>(a.shape(0)), static_cast<npy_intp>(a.shape(1))};
+    PyObject* made = PyArray_SimpleNew(2, dims, NPY_INTP);
+    if (!made) throw py::error_already_set();
+    py::array out = py::reinterpret_steal<py::array>(made);
+    const T* v = data<T>(a);
+    i64* to = target<i64>(out);
+    if (!without_gil([&, rows = a.shape(0), length = a.shape(1)] { return argsort_rows(v, rows, length, stable, to); })) return py::none();
+    return out;
+  });
+}
+
+py::object select_matrix(const py::array& a, const std::vector<i64>& places) {
+  return with_type(a, [&](auto zero) -> py::object {
+    using T = decltype(zero);
+    const i64 rows = a.shape(0), length = a.shape(1), count = static_cast<i64>(places.size());
+    for (const i64 place : places)
+      if (place < 0 || place >= length) return py::none();
+    py::array out = like(a, count * rows);
+    const T* v = data<T>(a);
+    T* to = target<T>(out);
+    if (!without_gil([&] { return select_rows(v, rows, length, places.data(), count, to); })) return py::none();
+    return out.reshape({count, rows});
   });
 }
 
@@ -245,11 +274,34 @@ py::object cumsum_array(const py::array& a) {
   return out;
 }
 
+py::object search_array(const py::array& grid, const py::array& a, bool right) {
+  return with_type(a, [&](auto zero) -> py::object {
+    using T = decltype(zero);
+    py::array out = fresh(NPY_INTP, a.size());
+    const T *g = data<T>(grid), *v = data<T>(a);
+    i64* to = target<i64>(out);
+    if (!without_gil([&, m = grid.size(), n = a.size()] { return search(g, m, v, n, right, to); })) return py::none();
+    return out;
+  });
+}
+
+py::object interp_array(const py::array& x, const py::array& at, const py::array& value, double low, double high) {
+  py::array out = fresh(NPY_DOUBLE, x.size());
+  const double *v = data<double>(x), *p = data<double>(at), *f = data<double>(value);
+  double* to = target<double>(out);
+  if (!without_gil([&, m = at.size(), n = x.size()] { return interpolate(p, f, m, v, n, low, high, to); })) return py::none();
+  return out;
+}
+
 template <class T>
 void take_sort(int type) {
   PyArray_Descr* d = PyArray_DescrFromType(type);
   if (!d) throw py::error_already_set();
-  if (const PyArray_ArrFuncs* f = PyDataType_GetArrFuncs(d)) g_sort<T> = f->sort[NPY_QUICKSORT];
+  if (const PyArray_ArrFuncs* f = PyDataType_GetArrFuncs(d)) {
+    g_sort<T> = f->sort[NPY_QUICKSORT];
+    g_argsort<T>[0] = f->argsort[NPY_QUICKSORT];
+    g_argsort<T>[1] = f->argsort[NPY_STABLESORT];
+  }
   Py_DECREF(d);
 }
 
@@ -265,6 +317,8 @@ void add_kernels(py::module_& m) {
   take_sort<std::uint32_t>(NPY_UINT32);
   m.def("sort", &sort_array, py::arg("a"), py::arg("stable"));
   m.def("sort_rows", &sort_matrix, py::arg("a"));
+  m.def("argsort_rows", &argsort_matrix, py::arg("a"), py::arg("stable"));
+  m.def("select_rows", &select_matrix, py::arg("a"), py::arg("places"));
   m.def("argsort", &argsort_array, py::arg("a"), py::arg("distinct"));
   m.def("select", &select_array, py::arg("a"), py::arg("places"), py::arg("skip_nan"));
   m.def("count_nan", &count_nan);
@@ -275,6 +329,8 @@ void add_kernels(py::module_& m) {
   m.def("nonzero", &nonzero_array);
   m.def("choose", &choose_array);
   m.def("cumsum", &cumsum_array);
+  m.def("search", &search_array, py::arg("grid"), py::arg("a"), py::arg("right"));
+  m.def("interp", &interp_array, py::arg("x"), py::arg("at"), py::arg("value"), py::arg("low"), py::arg("high"));
 }
 
 }  // namespace turbo

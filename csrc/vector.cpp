@@ -171,6 +171,10 @@ TURBO_INLINE void sort_block(T* v, i64 n) {
 
 constexpr i64 kFew = 8 * kLanes;
 
+// Longer arrays are left alone: numpy's sort is as fast there, as they and
+// their copy fill more than the first cache.
+constexpr i64 kMostItems = 4096;
+
 // Up to kFew items.
 template <class T>
 void sort_few(T* v, i64 n) {
@@ -227,10 +231,12 @@ class Scale {
     }
   }
   bool exact() const { return !kReal && shift_ == 0; }
-  TURBO_INLINE void number(const T* v, int n, u32* out) const {
+  static constexpr bool real() { return kReal; }
+  template <class N>
+  TURBO_INLINE void number(const T* v, int n, N* out) const {
     for (int i = 0; i < n; ++i) {
-      if constexpr (kReal) out[i] = static_cast<u32>(static_cast<i32>((v[i] - low_) * factor_));
-      else out[i] = static_cast<u32>((static_cast<u64>(v[i]) - static_cast<u64>(low_)) >> shift_);
+      if constexpr (kReal) out[i] = static_cast<N>(static_cast<i32>((v[i] - low_) * factor_));
+      else out[i] = static_cast<N>((static_cast<u64>(v[i]) - static_cast<u64>(low_)) >> shift_);
     }
   }
 
@@ -271,16 +277,73 @@ bool looks_spread(const T* v, i64 n, const Scale<T>& scale) {
   return pairs < 25;  // 2 if they are even
 }
 
+// Turns counts into the sums up to and including each. A whole number of registers.
+TURBO_INLINE void add_up(unsigned short* count, int n) {
+  __m256i before = _mm256_setzero_si256();
+  for (int c = 0; c < n; c += 16) {
+    __m256i x = _mm256_load_si256(reinterpret_cast<const __m256i*>(count + c));
+    x = _mm256_add_epi16(x, _mm256_slli_si256(x, 2));
+    x = _mm256_add_epi16(x, _mm256_slli_si256(x, 4));
+    x = _mm256_add_epi16(x, _mm256_slli_si256(x, 8));
+    // The sum of the lower half goes to all of the upper one.
+    const __m256i half = _mm256_permute2x128_si256(x, x, 0x08);
+    x = _mm256_add_epi16(x, _mm256_shuffle_epi8(half, _mm256_set1_epi16(0x0F0E)));
+    x = _mm256_add_epi16(x, before);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(count + c), x);
+    before = _mm256_permute4x64_epi64(_mm256_shuffle_epi8(x, _mm256_set1_epi16(0x0F0E)), 0xFF);
+  }
+}
+
+// Deals the items out to two cells or more for each: hardly any is out of
+// place then. False, with the items in any order in `out`, if many are.
+template <class T>
+bool sort_cells(const T* v, i64 n, T low, T high, T* spare, T* out) {
+  int bits = 5;
+  while (i64{1} << bits < 2 * n) ++bits;
+  Scale<T> scale;
+  if (low == high || !scale.set(low, high, bits)) {
+    if (v != out) std::memcpy(out, v, static_cast<std::size_t>(n) * sizeof(T));
+    return false;
+  }
+  const int cells = 1 << bits;
+  unsigned short number[kMostItems];
+  alignas(32) unsigned short end[2 * kMostItems];
+  std::memset(end, 0, static_cast<std::size_t>(cells) * sizeof(end[0]));
+  scale.number(v, static_cast<int>(n), number);
+  for (i64 i = 0; i < n; ++i) ++end[number[i]];
+  add_up(end, cells);
+  for (i64 i = 0; i < n; ++i) spare[--end[number[i]]] = v[i];
+  i64 moves = 2 * n;
+  T last = out[0] = spare[0];
+  for (i64 i = 1; i < n; ++i) {
+    const T x = spare[i];
+    if (!(x < last)) {
+      out[i] = last = x;
+      continue;
+    }
+    i64 to = i;
+    do {
+      out[to] = out[to - 1];
+      --to;
+    } while (to > 0 && x < out[to - 1]);
+    out[to] = x;
+    moves -= i - to;
+    if (moves < 0) {
+      std::memcpy(out, spare, static_cast<std::size_t>(n) * sizeof(T));
+      return false;
+    }
+  }
+  return true;
+}
+
 // Two rounds of dealing out by the halves of the items' numbers bring them
 // into order, but for the few with the same number. False, with anything in
 // `out`, if they lie so close together in places that these are not few, or if
 // there is a NaN. `out` may be v.
 template <class T, int kBits>
-bool sort_spread(const T* v, i64 n, T* spare, T* out) {
+bool sort_spread(const T* v, i64 n, T low, T high, T* spare, T* out) {
   constexpr u32 kSize = u32{1} << kBits;
   constexpr int kBlock = 64;
-  T low, high;
-  if (!extremes(v, n, low, high)) return false;
   Scale<T> scale;
   if (low == high || !scale.set(low, high, 2 * kBits) || !looks_spread<kBits>(v, n, scale)) return false;
   u32 first[kSize] = {}, second[kSize] = {}, number[kBlock];
@@ -328,15 +391,13 @@ bool sort_spread(const T* v, i64 n, T* spare, T* out) {
   return true;
 }
 
-// Longer arrays are left alone: numpy's sort is as fast there, as the second
-// round writes to more places than the first-level cache holds.
-constexpr i64 kMostItems = 4096;
-
 template <class T>
 bool sort_many(const T* v, i64 n, T* out) {
   if (n > kMostItems || !looks_varied(v, n)) return false;
-  T spare[kMostItems];
-  return n <= 256 ? sort_spread<T, 6>(v, n, spare, out) : sort_spread<T, 8>(v, n, spare, out);
+  T spare[kMostItems], low, high;
+  if (!extremes(v, n, low, high)) return false;
+  if (sort_cells(v, n, low, high, spare, out)) return true;
+  return n <= 256 ? sort_spread<T, 6>(out, n, low, high, spare, out) : sort_spread<T, 8>(out, n, low, high, spare, out);
 }
 
 // In place. False with the numbers as they were, or in another order.
@@ -365,25 +426,31 @@ void flip(u64* v, i64 n) {
   for (i64 i = 0; i < n; ++i) v[i] ^= u64{1} << 63;
 }
 
-bool detect() {
+// `most`: also those with AVX-512.
+bool detect(bool most) {
 #ifdef _MSC_VER
   int r[4];
   __cpuid(r, 1);
   if (!(r[2] >> 27 & 1) || !(r[2] >> 12 & 1)) return false;  // XSAVE, FMA
   if ((_xgetbv(0) & 6) != 6) return false;
   __cpuidex(r, 7, 0);
-  return (r[1] >> 5 & 1) && !(r[1] >> 16 & 1);
+  return (r[1] >> 5 & 1) && (most || !(r[1] >> 16 & 1));
 #else
   __builtin_cpu_init();
   return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("popcnt") &&
-         !__builtin_cpu_supports("avx512f");
+         (most || !__builtin_cpu_supports("avx512f"));
 #endif
 }
 
 }  // namespace
 
 bool vector_code() {
-  static const bool found = detect();
+  static const bool found = detect(false);
+  return found;
+}
+
+bool vector_code_any() {
+  static const bool found = detect(true);
   return found;
 }
 
@@ -511,6 +578,7 @@ int vector_exp(const double* x, int n, double* out, int* open, double* x_open) {
 #else
 
 bool vector_code() { return false; }
+bool vector_code_any() { return false; }
 bool vector_sort(double*, i64) { return false; }
 bool vector_sort(i64*, i64) { return false; }
 bool vector_sort(u64*, i64) { return false; }

@@ -25,13 +25,22 @@ bool select(const T* v, i64 n, const i64* places, i64 count, bool skip_nan, T* o
 template <class T>
 void sort_rows(const T* v, i64 rows, i64 length, T* out);
 
+// The order of every row, by numpy's own sort where equal numbers or NaN
+// leave it open.
+template <class T>
+bool argsort_rows(const T* v, i64 rows, i64 length, bool stable, i64* out);
+
+// out[k * rows + r]: what comes at places[k] of row r once it is sorted.
+template <class T>
+bool select_rows(const T* v, i64 rows, i64 length, const i64* places, i64 count, T* out);
+
 template <class T>
 class Unique {
  public:
   // Finds the distinct values; read() then writes what was asked for. With
   // wants_room() in between, sort() has to go first, with room for all n values.
   bool find(const T* v, i64 n, bool index, bool inverse, bool equal_nan);
-  bool wants_room() const { return !few_ && !rows_; }
+  bool wants_room() const { return !few_ && !records_; }
   void sort(const T* v, T* sorted);
   // The room given to sort() holds the result as it is.
   bool all_distinct() const { return sorted_ && size_ == n_; }
@@ -46,6 +55,7 @@ class Unique {
     i64 count, first;
   };
 
+  void find_cells(bool index, bool inverse);
   bool find_few(const T* v, bool inverse);
   void find_many(const T* v);
   void count_distinct(const std::vector<i64>& distinct);
@@ -58,12 +68,13 @@ class Unique {
   bool few_ = false;
   std::vector<Group> groups_;
   std::vector<std::vector<u32>> number_;
+  std::vector<i64> cell_number_;  // of the value in a cell, where each cell has one
   std::unique_ptr<u32[]> code_;
   // Many: the values in order, or the keys in order and their rows.
   const T* sorted_ = nullptr;
   std::unique_ptr<Buckets<T>> buckets_;
   std::unique_ptr<U[]> keys_;
-  std::unique_ptr<u32[]> rows_;
+  std::unique_ptr<u64[]> records_;
   std::vector<i64> before_;  // distinct values in the buckets before
 };
 

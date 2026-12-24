@@ -8,6 +8,8 @@ namespace turbo {
 
 // Where numpy itself has AVX-512 code, that is faster than the code here.
 bool vector_code();
+// Whether the code runs here at all, faster than numpy's or not.
+bool vector_code_any();
 
 // Sorts numbers without NaN and without zeros of both signs, for which any way
 // of sorting gives the same bytes. False, with the numbers in any order, if

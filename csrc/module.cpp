@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "api.h"
 #include "kernels.h"
 #include "memory.h"
 #include "pool.h"
@@ -136,7 +137,8 @@ bool goes_past(const Loop& f, char** args, npy_intp n, const npy_intp* steps) {
 void run_loop(const Loop& f, char** args, const npy_intp* dims, const npy_intp* steps, void* data) {
   const npy_intp n = dims[0];
   const npy_intp worth = n / f.grain.load(std::memory_order_relaxed);
-  const npy_intp tasks = worth < 2 ? 1 : std::min<npy_intp>(worth, turbo::threads());
+  // More pieces than threads: a thread that shares its core takes fewer.
+  const npy_intp tasks = worth < 2 || turbo::threads() < 2 ? 1 : std::min<npy_intp>(worth, 4 * turbo::threads());
   // numpy lets go of the GIL for long loops; a loop may want it to warn, so
   // waiting here with the GIL held could block for ever.
   if (tasks < 2 || PyGILState_Check() || !independent(f, args, n, steps)) {
@@ -273,6 +275,36 @@ int restore(const py::object& ufunc) {
   return count;
 }
 
+// Whether the C library's exp is as exact as vector_exp wants it.
+bool exp_agrees() {
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 28)
+  return turbo::vector_code_any();
+#else
+  return false;
+#endif
+}
+
+void plain_exp(const double* x, std::int64_t n, double* out) {
+  static const bool fast = exp_agrees();
+  constexpr std::int64_t kBlock = 256;
+  int open[kBlock];
+  double x_open[kBlock];
+  for (std::int64_t i = 0; i < n; i += kBlock) {
+    const int length = static_cast<int>(std::min(kBlock, n - i));
+    if (!fast) {
+      for (int k = 0; k < length; ++k) out[i + k] = std::exp(x[i + k]);
+      continue;
+    }
+    const int count = turbo::vector_exp(x + i, length, out + i, open, x_open);
+    for (int k = 0; k < count; ++k) out[i + open[k]] = std::exp(x_open[k]);
+  }
+}
+
+const turbo::Api kApi = {
+    turbo::Api::kVersion, &turbo::threads,
+    [](int tasks, void (*job)(void*, int), void* data) { turbo::run(tasks, [=](int t) { job(data, t); }); },
+    &turbo::cache_size, &plain_exp};
+
 int import_numpy() {
   import_array1(-1);
   import_umath1(-1);
@@ -290,4 +322,5 @@ PYBIND11_MODULE(_core, m) {
   m.def("set_threads", &turbo::set_threads, py::arg("n"));
   turbo::add_kernels(m);
   turbo::add_memory(m);
+  m.attr("api") = py::capsule(&kApi, turbo::Api::kName);
 }

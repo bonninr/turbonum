@@ -1,20 +1,29 @@
 #define _CRT_SECURE_NO_WARNINGS  // getenv
 #include "pool.h"
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_M_X64)
 #include <intrin.h>
 #elif defined(__x86_64__)
 #include <cpuid.h>
+#include <emmintrin.h>
 #endif
 
 #include "stream.h"
@@ -52,12 +61,143 @@ std::size_t find_cache_size() {
   return most >= std::size_t{1} << 20 ? most : std::size_t{32} << 20;
 }
 
+inline void relax() {
+#if defined(_M_X64) || defined(__x86_64__)
+  _mm_pause();
+#elif defined(__aarch64__) && defined(__GNUC__)
+  __asm__ __volatile__("yield");
+#endif
+}
+
+// The processors in a row, those that share a last cache side by side.
+//
+// Task t of a job goes to the processor at the same place in that row if it is
+// free. Loops over one array cut it the same way every time, so its parts are
+// found in the cache that read them before: with several last caches that is
+// many times faster than memory, and than the cache of others.
+class Seats {
+ public:
+  struct Seat {
+    int at = 0, first = 0, last = 1;  // its place; those of the cache it belongs to
+  };
+
+  static const Seats& instance() {
+    static const Seats* seats = new Seats;
+    return *seats;
+  }
+
+  int count() const { return count_; }
+  // Processors that this process may keep busy: a container can have the time
+  // of fewer than it sees.
+  int allowed() const { return allowed_; }
+
+  // That of the processor this thread runs on, or the one with this number
+  // where the system does not tell.
+  Seat mine([[maybe_unused]] int number) const {
+#if defined(__linux__)
+    const int cpu = sched_getcpu();
+    if (cpu >= 0 && cpu < static_cast<int>(of_cpu_.size()) && of_cpu_[static_cast<std::size_t>(cpu)].at >= 0)
+      return of_cpu_[static_cast<std::size_t>(cpu)];
+#endif
+    return {number % count_, 0, count_};
+  }
+
+ private:
+  Seats() {
+    allowed_ = count_ = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+#if defined(__linux__)
+    double quota = 0, period = 0;
+    if (std::ifstream file("/sys/fs/cgroup/cpu.max"); file >> quota >> period && quota > 0 && period > 0)
+      allowed_ = std::clamp(static_cast<int>(quota / period + 0.5), 1, count_);
+    cpu_set_t may;
+    if (sched_getaffinity(0, sizeof may, &may) != 0) return;
+    // Processors by the first one that shares their last cache, then by the
+    // first one of their core.
+    const auto first_of = [](int cpu, const char* list) {
+      std::ifstream file("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + list);
+      int first = 0;
+      return file >> first ? first : -1;
+    };
+    std::map<std::pair<int, std::pair<int, int>>, int> row;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+      if (!CPU_ISSET(cpu, &may)) continue;
+      const int cache = first_of(cpu, "/cache/index3/shared_cpu_list"), core = first_of(cpu, "/topology/thread_siblings_list");
+      row[{cache, {core < 0 ? cpu : core, cpu}}] = cpu;
+      of_cpu_.resize(static_cast<std::size_t>(cpu) + 1, Seat{-1, 0, 1});
+    }
+    if (row.empty()) return;
+    count_ = static_cast<int>(row.size());
+    allowed_ = std::min(allowed_, count_);
+    int at = 0;
+    for (auto it = row.begin(); it != row.end();) {
+      const int first = at;
+      auto end = it;
+      for (; end != row.end() && end->first.first == it->first.first; ++end) ++at;
+      for (int k = first; it != end; ++it, ++k) of_cpu_[static_cast<std::size_t>(it->second)] = {k, first, at};
+    }
+#endif
+  }
+
+  int count_ = 1, allowed_ = 1;
+  std::vector<Seat> of_cpu_;
+};
+
 // Workers hold a shared_ptr: one that wakes up late finds an exhausted job
 // instead of claiming into the next one.
 struct Job {
-  const std::function<void(int)>* fn = nullptr;
-  int tasks = 0;
-  std::atomic<int> next{0}, helpers{0}, done{0};
+  Job(const std::function<void(int)>& f, int count, int others)
+      : fn(&f), tasks(count), taken(new std::atomic<char>[static_cast<std::size_t>(count)]()), left(count), helpers(others) {}
+
+  const std::function<void(int)>* fn;
+  const int tasks;
+  const std::unique_ptr<std::atomic<char>[]> taken;
+  std::atomic<int> left;     // tasks that nobody has claimed
+  std::atomic<int> helpers;  // workers that may still join
+  std::atomic<int> done{0};
+
+  bool claim(int t) {
+    auto& flag = taken[static_cast<std::size_t>(t)];
+    if (flag.load(std::memory_order_relaxed) || flag.exchange(1, std::memory_order_relaxed)) return false;
+    left.fetch_sub(1, std::memory_order_relaxed);
+    return true;
+  }
+};
+
+// Goes through the tasks of a job from a seat on: first those from its own
+// place to the end of its cache's share, then the rest of that share, then
+// those of the other caches.
+class Claims {
+ public:
+  Claims(Job& job, Seats::Seat seat) : job_(job) {
+    const std::int64_t count = Seats::instance().count(), tasks = job.tasks;
+    const auto place = [&](int at) { return static_cast<int>(tasks * at / count); };
+    first_ = place(seat.first);
+    end_ = place(seat.last);
+    from_ = at_ = place(seat.at);
+  }
+
+  int next() {  // -1: none left
+    while (job_.left.load(std::memory_order_relaxed) > 0) {
+      if (at_ < end_) {
+        if (job_.claim(at_++)) return at_ - 1;
+      } else if (from_ > first_) {  // back to what lies before the seat
+        end_ = from_;
+        at_ = from_ = first_;
+      } else if (!outside_) {
+        outside_ = true;
+        at_ = from_ = first_ = 0;
+        end_ = job_.tasks;
+      } else {
+        return -1;
+      }
+    }
+    return -1;
+  }
+
+ private:
+  Job& job_;
+  int first_ = 0, end_ = 0, from_ = 0, at_ = 0;
+  bool outside_ = false;
 };
 
 thread_local bool t_in_task = false, t_inline = false;
@@ -70,10 +210,9 @@ class Pool {
     return *pool;
   }
 
-  int size() const { return size_; }
-
   bool run(int tasks, int limit, const std::function<void(int)>& fn, bool wait) {
-    if (tasks <= 1 || limit <= 1 || size_ == 1 || t_in_task || t_inline) {
+    limit = std::min({tasks, limit, kMostThreads});
+    if (limit <= 1 || t_in_task || t_inline) {
       for (int t = 0; t < tasks; ++t) fn(t);
       return true;
     }
@@ -83,40 +222,44 @@ class Pool {
     } else if (!one_at_a_time.try_lock()) {
       return false;
     }
-    auto job = std::make_shared<Job>();
-    job->fn = &fn;
-    job->tasks = tasks;
-    job->helpers = std::min({tasks, limit, size_}) - 1;
+    for (; workers_ < limit - 1; ++workers_) std::thread([this, k = workers_ + 1] { worker(k); }).detach();
+    const auto job = std::make_shared<Job>(fn, tasks, limit - 1);
     {
       std::lock_guard<std::mutex> lock(mutex_);
       job_ = job;
       ++generation_;
     }
-    wake_.notify_all();
-    work(*job);
+    if (limit - 1 == workers_) {
+      wake_.notify_all();
+    } else {
+      for (int k = 1; k < limit; ++k) wake_.notify_one();
+    }
+    work(*job, 0);
+    // The others are about to finish as well: asleep, it would take longer to
+    // hear of it.
+    for (int k = 0; k < kSpins && job->done.load(std::memory_order_acquire) != tasks; ++k) relax();
     std::unique_lock<std::mutex> lock(mutex_);
-    finished_.wait(lock, [&] { return job->done.load() == tasks; });
+    finished_.wait(lock, [&] { return job->done.load(std::memory_order_acquire) == tasks; });
     job_.reset();
     return true;
   }
 
  private:
-  Pool() : size_(std::max(1, static_cast<int>(std::thread::hardware_concurrency()))) {
-    for (int i = 1; i < size_; ++i) std::thread([this] { worker(); }).detach();
-  }
+  static constexpr int kSpins = 2000, kMostThreads = 1024;
 
-  void work(Job& job) {
+  void work(Job& job, int number) {
     t_in_task = true;
     int count = 0;
-    for (int t = job.next++; t < job.tasks; t = job.next++, ++count) (*job.fn)(t);
+    Claims claims(job, Seats::instance().mine(number));
+    for (int t = claims.next(); t >= 0; t = claims.next(), ++count) (*job.fn)(t);
     t_in_task = false;
-    if (count && job.done.fetch_add(count) + count == job.tasks) {
+    if (count && job.done.fetch_add(count, std::memory_order_acq_rel) + count == job.tasks) {
       std::lock_guard<std::mutex> lock(mutex_);
       finished_.notify_all();
     }
   }
 
-  void worker() {
+  void worker(int number) {
     std::uint64_t seen = 0;
     for (;;) {
       std::shared_ptr<Job> job;
@@ -126,11 +269,11 @@ class Pool {
         seen = generation_;
         job = job_;
       }
-      if (job && job->helpers.fetch_sub(1) > 0) work(*job);
+      if (job && job->helpers.fetch_sub(1) > 0) work(*job, number);
     }
   }
 
-  const int size_;
+  int workers_ = 0;
   std::mutex caller_, mutex_;
   std::condition_variable wake_, finished_;
   std::shared_ptr<Job> job_;
@@ -157,7 +300,7 @@ std::size_t cache_size() {
 int threads() {
   if (const int n = g_override.load()) return n;
   if (const int n = from_environment()) return n;
-  return Pool::instance().size();
+  return Seats::instance().allowed();
 }
 
 void set_threads(int n) { g_override = std::max(0, n); }

@@ -1,5 +1,8 @@
 """Every accelerated call against numpy itself, bit for bit."""
+import os
 import pickle
+import subprocess
+import sys
 import threading
 import warnings
 
@@ -172,11 +175,13 @@ def splits(monkeypatch, module, f):
     return sum(done)
 
 
-@pytest.mark.parametrize("name", ["median", "sort_kind", "argsort", "interp", "searchsorted"])
+@pytest.mark.parametrize("name", ["median", "sort_kind", "argsort", "searchsorted"])
 def test_rows_are_split(name, monkeypatch):
-    x = np.nan_to_num(_values(np.dtype("f8"))[:600_000].reshape(600, 1000))
+    """Types without a kernel, and orders that numpy has to find."""
+    x = np.nan_to_num(_values(np.dtype("f4"))[:600_000].reshape(600, 1000)).astype("f8" if name == "sort_kind" else "f2")
     turbonum.install()
-    assert splits(monkeypatch, turbonum, lambda: ROWS[name](x)) == 1
+    call = (lambda: np.searchsorted(np.linspace(-1, 3, 99, dtype="f2"), x.ravel())) if name == "searchsorted" else (lambda: ROWS[name](x))
+    assert splits(monkeypatch, turbonum, call) == 1
 
 
 def test_loops_are_replaced():
@@ -511,7 +516,7 @@ def test_rows_kernel_runs(monkeypatch):
 
 
 def test_quantiles_of_rows_are_split(monkeypatch):
-    x = _cases("f8")["table"]
+    x = _cases("f8")["table"].astype("f2")
     turbonum.install()
     assert splits(monkeypatch, turbonum, lambda: np.quantile(x, [0.1, 0.5], axis=1)) == 1
 
@@ -801,3 +806,118 @@ def test_unique_numbers(values):
             compare(lambda: np.unique(x, return_counts=counts), f"{dtype} {counts}")
     turbonum.install()
     assert np.unique(rng.random(300_000)).flags.writeable
+
+
+def _grids(dtype, m):
+    dtype = np.dtype(dtype)
+    r = rng.random(m)
+    if dtype.kind == "f":
+        yield "even", np.sort(r).astype(dtype)
+        yield "normal", np.sort(rng.standard_normal(m)).astype(dtype)
+        yield "crowded", np.sort(np.exp(r * 60 - 40)).astype(dtype)
+        yield "infinite", np.sort(np.concatenate([r[2:], [-np.inf, np.inf]])).astype(dtype)
+        yield "missing", np.sort(np.where(r < 0.1, np.nan, r)).astype(dtype)
+        yield "zeros", np.sort(np.round(r * 8 - 4)).astype(dtype)
+        yield "limits", np.sort(np.concatenate([r[2:], [-np.finfo(dtype).max, np.finfo(dtype).max]])).astype(dtype)
+    else:
+        info = np.iinfo(dtype)
+        yield "limits", np.sort(rng.integers(info.min, info.max, m, dtype=dtype, endpoint=True))
+        yield "outlier", np.sort(np.where(np.arange(m) == 0, info.max, (r * 1000).astype(dtype)))
+    yield "steps", np.arange(m).astype(dtype)
+    yield "ties", np.sort((r * m / 9).astype(dtype))
+    yield "equal", np.full(m, 3, dtype)
+    yield "no_order", (r * m).astype(dtype)
+
+
+@pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "i4", "u8", "u4"])
+def test_lookups(dtype):
+    for m in (1, 2, 3, 7, 60, 5000, 70_001):
+        for name, grid in _grids(dtype, m):
+            r = rng.random(LONG)
+            keys = np.where(r < 0.3, grid[rng.integers(0, m, LONG)], (r * (m + 2)).astype(dtype) - np.dtype(dtype).type(1))
+            if dtype[0] == "f":
+                keys = np.where(r < 0.6, r, keys).astype(dtype)
+                keys[::97] = np.resize(np.array([np.nan, np.inf, -np.inf, 0.0, -0.0]), len(keys[::97]))
+            for side in ("left", "right"):
+                compare(lambda: np.searchsorted(grid, keys, side), f"{name} {m} {side}")
+            if dtype == "f8":
+                height = np.where(rng.random(m) < 0.05, np.nan, np.where(rng.random(m) < 0.1, -0.0, rng.random(m)))
+                compare(lambda: np.interp(keys, grid, height), f"{name} {m}")
+                compare(lambda: np.interp(keys, grid, np.nan_to_num(height), left=-7, right=np.inf), f"{name} {m} ends")
+
+
+def test_lookup_arguments():
+    x, grid = rng.random(LONG), np.linspace(0, 1, 999)
+    holes = np.where(np.arange(999) % 100 == 7, np.nan, grid)
+    table = x[:140_000].reshape(350, 400)
+    calls = {
+        "table": lambda: np.searchsorted(grid, table),
+        "sorter": lambda: np.searchsorted(grid[::-1], x, sorter=np.arange(999)[::-1]),
+        "side": lambda: np.searchsorted(grid, x, "middle"),
+        "mixed": lambda: np.searchsorted(np.arange(5), x),
+        "half": lambda: np.searchsorted(grid.astype("f2"), x.astype("f2"), "right"),
+        "half_holes": lambda: np.searchsorted(holes.astype("f2"), x.astype("f2")),
+        "holes": lambda: np.searchsorted(holes, x),
+        "interp_holes": lambda: np.interp(x, holes, grid),
+        "interp_single": lambda: np.interp(x.astype("f4"), grid, grid[::-1]),
+        "interp_whole_x": lambda: np.interp((x * 5).astype("i4"), np.arange(9), np.arange(9) * 0.3),
+        "strided": lambda: np.searchsorted(np.repeat(grid, 2)[::2], x),
+        "empty": lambda: np.searchsorted(grid[:0], x),
+        "deep": lambda: np.searchsorted(grid.reshape(27, 37), x),
+        "interp_table": lambda: np.interp(table, grid, grid**2),
+        "interp_whole": lambda: np.interp(x, np.arange(5), np.arange(5)),
+        "interp_strided": lambda: np.interp(x, np.repeat(grid, 2)[::2], grid[::-1]),
+        "interp_period": lambda: np.interp(x, grid, grid**2, period=0.7),
+        "interp_complex": lambda: np.interp(x, grid, grid * 1j),
+        "interp_lengths": lambda: np.interp(x, grid, grid[1:]),
+        "interp_empty": lambda: np.interp(x, grid[:0], grid[:0]),
+        "interp_left": lambda: np.interp(x * 3 - 1, grid, grid, "a"),
+    }
+    for name, f in calls.items():
+        compare(f, name)
+
+
+@pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "i4", "u8", "u4"])
+def test_places_in_rows(dtype):
+    """Orders and order statistics of every row."""
+    for length in (2, 9, 100, 1000, 4097):
+        for name, x in _short_cases(dtype, 140_000):
+            rows = x[: len(x) // length * length].reshape(-1, length)
+            for f in (
+                lambda: np.argsort(rows),
+                lambda: np.argsort(rows, axis=1, kind="stable"),
+                lambda: np.median(rows, axis=1),
+                lambda: np.percentile(rows, 95, axis=1),
+                lambda: np.quantile(rows, [0, 0.31, 0.5, 1], axis=1),
+                lambda: np.quantile(rows, 0.2, axis=1, method="nearest"),
+            ):
+                compare(f, f"{name} {length}")
+
+
+def test_row_kernels_run(monkeypatch):
+    watched = Watched(turbonum._core)
+    turbonum.install()
+    monkeypatch.setattr(turbonum.kernels, "_core", watched)
+    x = rng.random((600, 1000))
+    np.argsort(x, axis=1), np.median(x, axis=1)
+    assert watched.used == ["argsort_rows", "select_rows"]
+    np.searchsorted(x[0], x[1:].ravel()), np.searchsorted(np.sort(x[0]), x.ravel()), np.interp(x.ravel(), np.sort(x[0]), x[0])
+    assert watched.used[2:] == ["search", "interp"]
+
+
+def test_plain_loops():
+    """The loops for processors without AVX2 give the same."""
+    code = """if True:
+        import sys, numpy as np, turbonum
+        from turbonum import _core
+        r = np.random.default_rng(3)
+        for x in (r.random(70_001), r.normal(size=70_001).astype("f4"), r.integers(-10**17, 10**17, 70_001), r.integers(0, 300, 70_001, dtype="u4")):
+            rows = x[:70_000].reshape(70, 1000)
+            e = np.sort(rows, axis=1)
+            assert (_core.sort(x, False) == np.sort(x)).all() and (_core.argsort(x, False) == np.argsort(x, kind="stable")).all()
+            assert (_core.select_rows(rows, [0, 499, 999]) == e.T[[0, 499, 999]]).all()
+            assert (_core.argsort_rows(rows, True) == np.argsort(rows, axis=1, kind="stable")).all()
+            assert (_core.unique(x, False, True, True, True)[1] == np.unique(x, return_inverse=True)[1]).all()
+        print("same")"""
+    found = subprocess.run([sys.executable, "-c", code], env={**os.environ, "TURBONUM_SIMD": "basic"}, capture_output=True, text=True)
+    assert found.stdout.strip() == "same", found.stderr
