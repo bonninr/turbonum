@@ -14,12 +14,16 @@ if(NOT pybind11_DIR)
 endif()
 find_package(pybind11 CONFIG REQUIRED)
 
-pybind11_add_module(_core csrc/module.cpp csrc/pool.cpp csrc/kernels.cpp csrc/order.cpp csrc/lookup.cpp csrc/memory.cpp)
+pybind11_add_module(_core csrc/module.cpp csrc/pool.cpp csrc/kernels.cpp csrc/order.cpp csrc/lookup.cpp csrc/memory.cpp
+                    csrc/routed.cpp csrc/vector.cpp)
 target_link_libraries(_core PRIVATE Python::NumPy)
 target_compile_definitions(_core PRIVATE NPY_NO_DEPRECATED_API=NPY_2_0_API_VERSION)
 if(MSVC)
   target_compile_options(_core PRIVATE /W4 /wd4127)
 else()
   target_compile_options(_core PRIVATE -Wall -Wextra -ffp-contract=off)  # a * b + c rounds twice, as in numpy
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+    set_source_files_properties(csrc/vector.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mbmi;-mbmi2;-mpopcnt")
+  endif()
 endif()
 install(TARGETS _core DESTINATION turbonum)

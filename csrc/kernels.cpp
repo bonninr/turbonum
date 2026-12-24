@@ -12,6 +12,7 @@
 
 #include "lookup.h"
 #include "order.h"
+#include "routed.h"
 
 namespace turbo {
 namespace {
@@ -74,6 +75,22 @@ py::object sort_array(const py::array& a, bool stable) {
   });
 }
 
+py::object sort_matrix(const py::array& a) {
+  return with_type(a, [&](auto zero) -> py::object {
+    using T = decltype(zero);
+    PyObject* made = PyArray_NewLikeArray(raw(a), NPY_CORDER, nullptr, 0);
+    if (!made) throw py::error_already_set();
+    py::array out = py::reinterpret_steal<py::array>(made);
+    const T* v = data<T>(a);
+    T* to = target<T>(out);
+    without_gil([&, rows = a.shape(0), length = a.shape(1)] {
+      sort_rows(v, rows, length, to);
+      return true;
+    });
+    return out;
+  });
+}
+
 py::object argsort_array(const py::array& a, bool distinct) {
   return with_type(a, [&](auto zero) -> py::object {
     using T = decltype(zero);
@@ -121,7 +138,17 @@ py::object unique_array(const py::array& a, bool index, bool inverse, bool count
     Unique<T> unique;
     if (!without_gil([&] { return unique.find(v, n, index, inverse, equal_nan); })) return py::none();
     py::list found;
-    py::array values = like(a, unique.size());
+    py::object room = py::none();
+    if (unique.wants_room()) {
+      py::array all = like(a, n);
+      T* to = target<T>(all);
+      without_gil([&] {
+        unique.sort(v, to);
+        return true;
+      });
+      room = all;
+    }
+    py::array values = unique.all_distinct() ? py::array(room) : like(a, unique.size());
     found.append(values);
     i64* to[3] = {};
     const auto want = [&](bool wanted, i64*& place, i64 length) {
@@ -229,6 +256,7 @@ void take_sort(int type) {
 }  // namespace
 
 void add_kernels(py::module_& m) {
+  add_routed(m);
   take_sort<double>(NPY_DOUBLE);
   take_sort<float>(NPY_FLOAT);
   take_sort<std::int64_t>(NPY_INT64);
@@ -236,6 +264,7 @@ void add_kernels(py::module_& m) {
   take_sort<std::uint64_t>(NPY_UINT64);
   take_sort<std::uint32_t>(NPY_UINT32);
   m.def("sort", &sort_array, py::arg("a"), py::arg("stable"));
+  m.def("sort_rows", &sort_matrix, py::arg("a"));
   m.def("argsort", &argsort_array, py::arg("a"), py::arg("distinct"));
   m.def("select", &select_array, py::arg("a"), py::arg("places"), py::arg("skip_nan"));
   m.def("count_nan", &count_nan);

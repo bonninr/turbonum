@@ -11,8 +11,46 @@
 #include <thread>
 #include <vector>
 
+#if defined(_M_X64)
+#include <intrin.h>
+#elif defined(__x86_64__)
+#include <cpuid.h>
+#endif
+
+#include "stream.h"
+
 namespace turbo {
 namespace {
+
+// The processor's own description of its caches; Intel and AMD give it in the
+// same form under different numbers.
+std::size_t find_cache_size() {
+  std::size_t most = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+  const auto ask = [](unsigned leaf, unsigned part, unsigned* r) {
+#ifdef _MSC_VER
+    __cpuidex(reinterpret_cast<int*>(r), static_cast<int>(leaf), static_cast<int>(part));
+#else
+    __cpuid_count(leaf, part, r[0], r[1], r[2], r[3]);
+#endif
+  };
+  unsigned r[4];
+  ask(0, 0, r);
+  const bool amd = r[2] == 0x444D4163 || r[2] == 0x656E6975;  // "cAMD", "uine" of Hygon
+  const unsigned top = r[0];
+  ask(0x80000000u, 0, r);
+  const unsigned leaf = amd ? 0x8000001Du : 4u;
+  if (amd ? r[0] >= leaf : top >= leaf) {
+    for (unsigned part = 0; part < 16; ++part) {
+      ask(leaf, part, r);
+      if ((r[0] & 31) == 0) break;
+      const std::size_t line = (r[1] & 4095) + 1, parts = (r[1] >> 12 & 1023) + 1, ways = (r[1] >> 22) + 1;
+      most = std::max(most, line * parts * ways * (std::size_t{r[2]} + 1));
+    }
+  }
+#endif
+  return most >= std::size_t{1} << 20 ? most : std::size_t{32} << 20;
+}
 
 // Workers hold a shared_ptr: one that wakes up late finds an exhausted job
 // instead of claiming into the next one.
@@ -110,6 +148,11 @@ int from_environment() {
 }
 
 }  // namespace
+
+std::size_t cache_size() {
+  static const std::size_t size = find_cache_size();
+  return size;
+}
 
 int threads() {
   if (const int n = g_override.load()) return n;

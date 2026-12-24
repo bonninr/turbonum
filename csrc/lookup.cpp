@@ -1,7 +1,10 @@
 #include "lookup.h"
 
 #include <cstring>
+#include <thread>
 #include <utility>
+
+#include "stream.h"
 
 #if defined(_M_X64) || defined(__x86_64__)
 #include <xmmintrin.h>
@@ -152,27 +155,57 @@ void Nonzero<T>::read(i64* out) const {
 
 template <class T>
 void choose(const bool* pick, const T* x, const T* y, i64 n, T* out) {
+  const bool past = worth_streaming(static_cast<std::size_t>(n) * (3 * sizeof(T) + 1));
   run_ranges(tasks_for(n), n, [&](int, i64 lo, i64 hi) {
-    for (i64 i = lo; i < hi; ++i) {
-      const T a = x[i], b = y[i];
-      out[i] = pick[i] ? a : b;
-    }
+    write_blocks(out, lo, hi, past, [&](T* to, i64 from, i64 end) {
+      const bool* p = pick + from;
+      const T *a = x + from, *b = y + from;
+      for (i64 i = 0; i < end - from; ++i) {
+        const T s = a[i], t = b[i];
+        to[i] = p[i] ? s : t;
+      }
+    });
   });
 }
 
+namespace {
+
+void wait_for(const std::atomic<bool>& ready) {
+  for (int tries = 0; !ready.load(std::memory_order_acquire); ++tries)
+    if (tries > 1000) std::this_thread::yield();
+}
+
+}  // namespace
+
+// Adds up a block, waits for the sum of all before it, passes the new sum on
+// and writes the block while it is still in the cache: one trip to memory.
 void cumsum(const i64* v, i64 n, i64* out) {
-  // Sums wrap around, as numpy's do.
+  constexpr i64 kBlock = 1 << 13;
+  struct alignas(kCacheLine) Start {
+    std::atomic<bool> ready{false};
+    u64 sum = 0;  // sums wrap around, as numpy's do
+  };
   const int tasks = tasks_for(n);
-  std::vector<u64> before(static_cast<std::size_t>(tasks) + 1, 0);
-  run_ranges(tasks, n, [&](int t, i64 lo, i64 hi) {
-    u64 sum = 0;
-    for (i64 i = lo; i < hi; ++i) sum += static_cast<u64>(v[i]);
-    before[static_cast<std::size_t>(t) + 1] = sum;
-  });
-  for (std::size_t t = 1; t < before.size(); ++t) before[t] += before[t - 1];
-  run_ranges(tasks, n, [&](int t, i64 lo, i64 hi) {
-    u64 sum = before[static_cast<std::size_t>(t)];
-    for (i64 i = lo; i < hi; ++i) out[i] = static_cast<i64>(sum += static_cast<u64>(v[i]));
+  const i64 blocks = tasks > 1 ? (n + kBlock - 1) / kBlock : 1;
+  const bool past = worth_streaming(static_cast<std::size_t>(n) * 2 * sizeof(i64));
+  const auto start = std::make_unique<Start[]>(static_cast<std::size_t>(blocks) + 1);
+  start[0].ready = true;
+  std::atomic<i64> next{0};
+  run_checked(tasks, [&](int) {
+    for (i64 b = next++; b < blocks; b = next++) {
+      const i64 lo = b * kBlock, hi = b + 1 == blocks ? n : lo + kBlock;
+      Start &here = start[static_cast<std::size_t>(b)], &after = start[static_cast<std::size_t>(b) + 1];
+      u64 sum = 0;
+      if (b + 1 < blocks)
+        for (i64 i = lo; i < hi; ++i) sum += static_cast<u64>(v[i]);
+      wait_for(here.ready);
+      after.sum = here.sum + sum;
+      after.ready.store(true, std::memory_order_release);
+      sum = here.sum;
+      write_blocks(out, lo, hi, past, [&](i64* to, i64 from, i64 end) {
+        for (i64 i = from; i < end; ++i) to[i - from] = static_cast<i64>(sum += static_cast<u64>(v[i]));
+      });
+    }
   });
 }
 

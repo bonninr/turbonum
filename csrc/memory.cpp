@@ -95,6 +95,7 @@ void* give(std::size_t size, bool zero, bool& reused) {
 
 // Takes a block back. False if it is not one of ours.
 bool take(void* user) {
+  if (reinterpret_cast<std::uintptr_t>(user) & (kLine - 1)) return false;  // spares most small blocks the lock
   State& s = state();
   std::vector<Kept> drop;
   {

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "parallel.h"
+#include "vector.h"
 
 namespace turbo {
 
@@ -47,11 +48,31 @@ template <class T>
 inline int (*g_sort)(void*, std::ptrdiff_t, void*) = nullptr;
 
 template <class T>
-void sort_run(T* v, i64 n) {
+void numpy_sort(T* v, i64 n) {
   if (n < 2) return;
   if (!g_sort<T> || g_sort<T>(v, static_cast<std::ptrdiff_t>(n), nullptr) != 0) {
     std::sort(v, v + n, [](T a, T b) { return a < b || (b != b && a == a); });
   }
+}
+
+// Numbers without NaN: which of the equal zeros comes first is left open.
+template <class T>
+void sort_run(T* v, i64 n) {
+  if (n < 2) return;
+  if constexpr (sizeof(T) == 8) {
+    if (vector_code() && vector_sort(v, n)) return;
+  }
+  numpy_sort(v, n);
+}
+
+// out = v as numpy's default sort leaves it.
+template <class T>
+void sort_copy(const T* v, i64 n, T* out) {
+  if constexpr (std::is_same_v<T, double> || std::is_same_v<T, std::int64_t>) {
+    if (n > 1 && vector_code() && vector_sort(v, n, out)) return;
+  }
+  std::copy(v, v + n, out);
+  numpy_sort(out, n);
 }
 
 template <class T>

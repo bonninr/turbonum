@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <cfenv>
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -24,6 +25,8 @@
 #include "kernels.h"
 #include "memory.h"
 #include "pool.h"
+#include "stream.h"
+#include "vector.h"
 
 namespace {
 
@@ -35,6 +38,7 @@ struct Loop {
   int index = 0, nin = 0, nargs = 0;
   std::atomic<npy_intp> grain{0};  // fewest elements worth a thread
   std::array<npy_intp, kMaxArgs> sizes{};
+  bool exp = false;  // vector_exp gives the same values
 };
 
 Loop g_loops[kMaxLoops];
@@ -61,6 +65,74 @@ bool independent(const Loop& f, char** args, npy_intp n, const npy_intp* steps) 
   return true;
 }
 
+// The loop on one core.
+void run_piece(const Loop& f, char** args, npy_intp n, const npy_intp* steps, void* data) {
+  constexpr npy_intp kItem = sizeof(double);
+  const char *x = args[0], *y = args[1];
+  if (!f.exp || n < 8 || steps[0] != kItem || steps[1] != kItem || (x != y && x < y + n * kItem && y < x + n * kItem)) {
+    f.original(args, &n, steps, data);
+    return;
+  }
+  const auto fits = [&](npy_intp i) {  // below 700 on either side, asked without raising a flag for NaN
+    return std::isless(std::fabs(reinterpret_cast<const double*>(x)[i]), 700.0);
+  };
+  if (!fits(0) && !fits(n / 2) && !fits(n - 1)) {  // likely none does, and all would be computed twice
+    f.original(args, &n, steps, data);
+    return;
+  }
+  constexpr npy_intp kBlock = 256;
+  int open[kBlock];
+  double x_open[kBlock], y_open[kBlock];
+  for (npy_intp i = 0; i < n; i += kBlock) {
+    const int length = static_cast<int>(std::min(kBlock, n - i));
+    auto* out = reinterpret_cast<double*>(args[1] + i * kItem);
+    const npy_intp count = turbo::vector_exp(reinterpret_cast<const double*>(args[0] + i * kItem), length, out, open, x_open);
+    if (count == 0) continue;
+    char* part[] = {reinterpret_cast<char*>(x_open), reinterpret_cast<char*>(y_open)};
+    f.original(part, &count, steps, data);
+    for (npy_intp k = 0; k < count; ++k) out[open[k]] = y_open[k];
+    if (count > length / 2 && i + kBlock < n) {  // overflows, NaN: not worth trying on
+      char* others[] = {args[0] + (i + kBlock) * kItem, args[1] + (i + kBlock) * kItem};
+      const npy_intp left = n - i - kBlock;
+      f.original(others, &left, steps, data);
+      return;
+    }
+  }
+}
+
+// The same for a result that goes past the cache: one output, next to each
+// other, starting where an item of its size may.
+void run_past(const Loop& f, char** args, npy_intp n, const npy_intp* steps, void* data) {
+  constexpr std::size_t kBytes = 8192;
+  alignas(turbo::kCacheLine) char block[kBytes];
+  const int o = f.nin;
+  const npy_intp size = steps[o];
+  char* part[kMaxArgs];
+  for (npy_intp i = 0; i < n;) {
+    const npy_intp head = static_cast<npy_intp>(turbo::to_line(args[o] + i * size)) / size;
+    const npy_intp length = std::min(n - i, head ? head : static_cast<npy_intp>(kBytes) / size);
+    for (int k = 0; k < o; ++k) part[k] = args[k] + i * steps[k];
+    part[o] = head ? args[o] + i * size : block;
+    run_piece(f, part, length, steps, data);
+    if (!head) turbo::stream(args[o] + i * size, block, static_cast<std::size_t>(length * size));
+    i += length;
+  }
+  turbo::stream_end();
+}
+
+bool goes_past(const Loop& f, char** args, npy_intp n, const npy_intp* steps) {
+  const int o = f.nin;
+  const npy_intp size = f.sizes[static_cast<std::size_t>(o)];
+  if (f.nargs != o + 1 || steps[o] != size || size > 16 || reinterpret_cast<std::uintptr_t>(args[o]) % static_cast<std::size_t>(size))
+    return false;
+  npy_intp each = 0;
+  for (int i = 0; i < f.nargs; ++i) {
+    if (i < o && args[i] == args[o]) return false;  // in place: the line is in the cache already
+    each += std::abs(steps[i]);
+  }
+  return turbo::worth_streaming(static_cast<std::size_t>(n * each));
+}
+
 void run_loop(const Loop& f, char** args, const npy_intp* dims, const npy_intp* steps, void* data) {
   const npy_intp n = dims[0];
   const npy_intp worth = n / f.grain.load(std::memory_order_relaxed);
@@ -68,9 +140,10 @@ void run_loop(const Loop& f, char** args, const npy_intp* dims, const npy_intp* 
   // numpy lets go of the GIL for long loops; a loop may want it to warn, so
   // waiting here with the GIL held could block for ever.
   if (tasks < 2 || PyGILState_Check() || !independent(f, args, n, steps)) {
-    f.original(args, dims, steps, data);
+    run_piece(f, args, n, steps, data);
     return;
   }
+  const bool past = goes_past(f, args, n, steps);
   std::atomic<int> raised{0};
   turbo::run(static_cast<int>(tasks), [&](int t) {
     const npy_intp lo = n * t / tasks & ~npy_intp{63};
@@ -82,7 +155,8 @@ void run_loop(const Loop& f, char** args, const npy_intp* dims, const npy_intp* 
     std::fexcept_t before;
     std::fegetexceptflag(&before, FE_ALL_EXCEPT);
     std::feclearexcept(FE_ALL_EXCEPT);
-    f.original(part, &length, steps, data);
+    if (past) run_past(f, part, length, steps, data);
+    else run_piece(f, part, length, steps, data);
     raised |= std::fetestexcept(FE_ALL_EXCEPT);
     std::fesetexceptflag(&before, FE_ALL_EXCEPT);
   });
@@ -121,6 +195,26 @@ bool plain(int type) {
          type == NPY_CFLOAT || type == NPY_CDOUBLE;
 }
 
+// Whether a loop is the C library's exp, and that one as exact as vector_exp
+// wants it. glibc states an error below 0.512 units in the last place since 2.28.
+bool exact_exp(const PyUFuncObject* u, PyUFuncGenericFunction loop, void* data, const int* types) {
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 28)
+  if (!turbo::vector_code() || std::string(u->name) != "exp" || types[0] != NPY_DOUBLE || types[1] != NPY_DOUBLE) return false;
+  constexpr int kTries = 2000;
+  std::vector<double> x(kTries), y(kTries);
+  for (int i = 0; i < kTries; ++i) x[static_cast<std::size_t>(i)] = std::sin(i * 1.7) * (i % 2 ? 1.5 : 690.0);
+  char* args[] = {reinterpret_cast<char*>(x.data()), reinterpret_cast<char*>(y.data())};
+  const npy_intp n = kTries, steps[] = {sizeof(double), sizeof(double)};
+  loop(args, &n, steps, data);
+  for (std::size_t i = 0; i < kTries; ++i)
+    if (y[i] != std::exp(x[i])) return false;
+  return true;
+#else
+  (void)u, (void)loop, (void)data, (void)types;
+  return false;
+#endif
+}
+
 // Replaces every loop over plain numbers; returns the slots taken.
 std::vector<int> parallelize(const py::object& ufunc, npy_intp grain) {
   PyUFuncObject* u = as_ufunc(ufunc);
@@ -152,6 +246,7 @@ std::vector<int> parallelize(const py::object& ufunc, npy_intp grain) {
       f.nargs = u->nargs;
       f.original = u->functions[k];
       for (int i = 0; i < u->nargs; ++i) f.sizes[static_cast<std::size_t>(i)] = item_size(types[i]);
+      f.exp = exact_exp(u, f.original, u->data ? const_cast<void*>(u->data[k]) : nullptr, types);
       ++g_count;
     } else if (f.original != u->functions[k]) {
       continue;  // somebody else replaced it since

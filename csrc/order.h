@@ -21,11 +21,20 @@ bool argsort(const T* v, i64 n, bool distinct, i64* out);
 template <class T>
 bool select(const T* v, i64 n, const i64* places, i64 count, bool skip_nan, T* out);
 
+// Every row of a matrix as numpy's default sort leaves it.
+template <class T>
+void sort_rows(const T* v, i64 rows, i64 length, T* out);
+
 template <class T>
 class Unique {
  public:
-  // Finds the distinct values; read() then writes what was asked for.
+  // Finds the distinct values; read() then writes what was asked for. With
+  // wants_room() in between, sort() has to go first, with room for all n values.
   bool find(const T* v, i64 n, bool index, bool inverse, bool equal_nan);
+  bool wants_room() const { return !few_ && !rows_; }
+  void sort(const T* v, T* sorted);
+  // The room given to sort() holds the result as it is.
+  bool all_distinct() const { return sorted_ && size_ == n_; }
   i64 size() const { return size_; }
   void read(T* values, i64* index, i64* inverse, i64* counts) const;
 
@@ -38,7 +47,8 @@ class Unique {
   };
 
   bool find_few(const T* v, bool inverse);
-  void find_many(const T* v, bool rows);
+  void find_many(const T* v);
+  void count_distinct(const std::vector<i64>& distinct);
   T value(U key) const { return minus_zero_ && key == K::of(T{0}) ? static_cast<T>(-0.0) : K::back(key); }
 
   i64 n_ = 0, size_ = 0, nans_ = 0, first_nan_ = 0;
@@ -49,7 +59,8 @@ class Unique {
   std::vector<Group> groups_;
   std::vector<std::vector<u32>> number_;
   std::unique_ptr<u32[]> code_;
-  // Many: the keys in order, and their rows.
+  // Many: the values in order, or the keys in order and their rows.
+  const T* sorted_ = nullptr;
   std::unique_ptr<Buckets<T>> buckets_;
   std::unique_ptr<U[]> keys_;
   std::unique_ptr<u32[]> rows_;

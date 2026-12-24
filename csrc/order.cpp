@@ -21,7 +21,7 @@ template <class T>
 bool sorted_nan(typename Keys<T>::U bits, T& out) {
   T v[256];
   for (int i = 0; i < 256; ++i) v[i] = i % 2 ? static_cast<T>(255 - i) : std::bit_cast<T>(bits);
-  sort_run(v, 256);
+  numpy_sort(v, 256);
   out = v[128];
   for (int i = 128; i < 256; ++i)
     if (std::memcmp(&v[i], &out, sizeof(T)) != 0 || !Keys<T>::nan(v[i])) return false;
@@ -86,6 +86,14 @@ bool sort_values(const T* v, i64 n, bool stable, T* out) {
   });
   std::fill(out + buckets.valid(), out + n, nan);
   return true;
+}
+
+template <class T>
+void sort_rows(const T* v, i64 rows, i64 length, T* out) {
+  const int tasks = static_cast<int>(std::min<i64>(tasks_for(rows * length), rows));
+  run_ranges(tasks, rows, [&](int, i64 lo, i64 hi) {
+    for (i64 r = lo; r < hi; ++r) sort_copy(v + r * length, length, out + r * length);
+  });
 }
 
 template <class T>
@@ -232,45 +240,69 @@ bool Unique<T>::find_few(const T* v, bool inverse) {
 }
 
 template <class T>
-void Unique<T>::find_many(const T* v, bool rows) {
+void Unique<T>::count_distinct(const std::vector<i64>& distinct) {
+  before_.assign(distinct.size() + 1, 0);
+  for (std::size_t b = 0; b < distinct.size(); ++b) before_[b + 1] = before_[b] + distinct[b];
+  size_ = before_.back() + (nans_ > 0);
+}
+
+template <class T>
+void Unique<T>::sort(const T* v, T* sorted) {
+  buckets_ = std::make_unique<Buckets<T>>(v, n_, levels_for(n_));
+  const Buckets<T>& buckets = *buckets_;
+  buckets.deal([&](i64 place, i64 i) { sorted[place] = v[i]; });
+  std::vector<i64> distinct(static_cast<std::size_t>(buckets.count()), 0);
+  run_checked(buckets.count(), [&](int b) {
+    T* x = sorted + buckets.start[static_cast<std::size_t>(b)];
+    const i64 m = buckets.size(b);
+    if (m == 0) return;
+    i64 count = 1;
+    if (!buckets.one_value(b)) {
+      sort_run(x, m);
+      for (i64 i = 1; i < m; ++i) count += x[i] != x[i - 1];
+    }
+    distinct[static_cast<std::size_t>(b)] = count;
+  });
+  if (nans_) sorted[n_ - 1] = nan_;
+  sorted_ = sorted;
+  count_distinct(distinct);
+}
+
+template <class T>
+void Unique<T>::find_many(const T* v) {
   buckets_ = std::make_unique<Buckets<T>>(v, n_, levels_for(n_));
   const Buckets<T>& buckets = *buckets_;
   keys_ = room<U>(n_);
-  if (rows) rows_ = room<u32>(n_);
+  rows_ = room<u32>(n_);
   buckets.deal([&, keys = keys_.get(), row = rows_.get()](i64 place, i64 i) {
     keys[place] = K::of(v[i]);
-    if (row) row[place] = static_cast<u32>(i);
+    row[place] = static_cast<u32>(i);
   });
-  before_.assign(static_cast<std::size_t>(buckets.count()) + 1, 0);
+  std::vector<i64> distinct(static_cast<std::size_t>(buckets.count()), 0);
   run_checked(buckets.count(), [&](int b) {
     const i64 lo = buckets.start[static_cast<std::size_t>(b)], m = buckets.size(b);
     if (m == 0) return;
     U* key = keys_.get() + lo;
     if (!buckets.one_value(b)) {
-      if (rows) {
-        const auto packed = room<u64>(m);
-        bool ties = false;
-        const u64 mask = (u64{1} << order_bucket(key, m, packed.get(), ties)) - 1;
-        const auto old_key = room<U>(m);
-        const auto old_row = room<u32>(m);
-        std::copy(key, key + m, old_key.get());
-        std::copy(rows_.get() + lo, rows_.get() + lo + m, old_row.get());
-        for (i64 i = 0; i < m; ++i) {
-          const std::size_t from = packed[static_cast<std::size_t>(i)] & mask;
-          key[i] = old_key[from];
-          rows_[static_cast<std::size_t>(lo + i)] = old_row[from];
-        }
-      } else {
-        sort_run(key, m);
+      const auto packed = room<u64>(m);
+      bool ties = false;
+      const u64 mask = (u64{1} << order_bucket(key, m, packed.get(), ties)) - 1;
+      const auto old_key = room<U>(m);
+      const auto old_row = room<u32>(m);
+      std::copy(key, key + m, old_key.get());
+      std::copy(rows_.get() + lo, rows_.get() + lo + m, old_row.get());
+      for (i64 i = 0; i < m; ++i) {
+        const std::size_t from = packed[static_cast<std::size_t>(i)] & mask;
+        key[i] = old_key[from];
+        rows_[static_cast<std::size_t>(lo + i)] = old_row[from];
       }
     }
-    i64 distinct = 1;
-    for (i64 i = 1; i < m; ++i) distinct += key[i] != key[i - 1];
-    before_[static_cast<std::size_t>(b) + 1] = distinct;
+    i64 count = 1;
+    for (i64 i = 1; i < m; ++i) count += key[i] != key[i - 1];
+    distinct[static_cast<std::size_t>(b)] = count;
   });
-  for (std::size_t b = 1; b < before_.size(); ++b) before_[b] += before_[b - 1];
-  size_ = before_.back();
-  if (rows && nans_) first_nan_ = rows_[static_cast<std::size_t>(buckets.valid())];
+  count_distinct(distinct);
+  if (nans_) first_nan_ = rows_[static_cast<std::size_t>(buckets.valid())];
 }
 
 template <class T>
@@ -289,8 +321,8 @@ bool Unique<T>::find(const T* v, i64 n, bool index, bool inverse, bool equal_nan
   auto sample = sample_keys(v, n, 2048);
   const auto distinct = std::unique(sample.begin(), sample.end()) - sample.begin();
   few_ = distinct <= 1024 && find_few(v, inverse);
-  if (!few_) find_many(v, index || inverse);
-  size_ += nans_ > 0;
+  if (few_) size_ += nans_ > 0;
+  else if (index || inverse) find_many(v);
   return true;
 }
 
@@ -300,6 +332,25 @@ void Unique<T>::read(T* values, i64* index, i64* inverse, i64* counts) const {
     values[size_ - 1] = nan_;
     if (index) index[size_ - 1] = first_nan_;
     if (counts) counts[size_ - 1] = nans_;
+  }
+  if (sorted_) {
+    run_checked(buckets_->count(), [&](int b) {
+      const i64 lo = buckets_->start[static_cast<std::size_t>(b)], m = buckets_->size(b);
+      i64 at = before_[static_cast<std::size_t>(b)];
+      const i64 end = before_[static_cast<std::size_t>(b) + 1];
+      const T* x = sorted_ + lo;
+      if (end - at == m) {
+        if (values != sorted_) std::copy(x, x + m, values + at);
+        if (counts) std::fill(counts + at, counts + end, i64{1});
+        return;
+      }
+      for (i64 i = 0, j = 0; i < m; i = j, ++at) {
+        for (j = i + 1; j < m && x[j] == x[i];) ++j;
+        values[at] = x[i];
+        if (counts) counts[at] = j - i;
+      }
+    });
+    return;
   }
   if (few_) {
     for (std::size_t g = 0; g < groups_.size(); ++g) {
@@ -338,6 +389,7 @@ void Unique<T>::read(T* values, i64* index, i64* inverse, i64* counts) const {
 #define TURBO_INSTANTIATE(T)                                                    \
   template bool sort_values<T>(const T*, i64, bool, T*);                        \
   template bool argsort<T>(const T*, i64, bool, i64*);                          \
+  template void sort_rows<T>(const T*, i64, i64, T*);                           \
   template bool select<T>(const T*, i64, const i64*, i64, bool, T*);            \
   template class Unique<T>;
 TURBO_INSTANTIATE(double)

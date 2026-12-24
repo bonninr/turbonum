@@ -57,6 +57,8 @@ def _stable(kind, stable):
 
 def sort(original, a, axis=-1, kind=None, *, stable=None):
     if _has_rows(a, axis):
+        if _long(a) and _stable(kind, stable) is False:
+            return _core.sort_rows(a)
         return split.rows(lambda part: original(part, 1, kind, stable=stable), a)
     if not _large(a) or not _whole(a, axis):
         return None

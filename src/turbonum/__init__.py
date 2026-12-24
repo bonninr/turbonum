@@ -13,7 +13,7 @@ import functools
 import numpy as np
 
 from . import kernels, memory, split
-from ._core import parallelize, restore, set_threads, threads
+from ._core import Routed, parallelize, restore, set_threads, threads
 
 __version__ = "0.2.0"
 __all__ = ["install", "installed", "parallelize", "restore", "set_threads", "threads", "uninstall"]
@@ -33,30 +33,25 @@ UFUNCS = {
 _undo: list = []
 
 
-def _patch(module, name, make):
+def _patch(module, name, fast):
     original = getattr(module, name)
-    replacement = functools.wraps(original)(make(original))
+    replacement = functools.wraps(original)(_routed(original, fast))
     setattr(module, name, replacement)
     _undo.append(lambda: setattr(module, name, original))
 
 
-def _routed(fast):
+def _routed(original, fast):
     """`fast` for the inputs it takes, the original for all others."""
+
+    def large(*args, **kwargs):
+        try:
+            found = fast(original, *args, **kwargs)
+        except Exception:  # the original reports it
+            found = None
+        return original(*args, **kwargs) if found is None else found
+
     at = 1 if fast is kernels.searchsorted else 0  # the argument whose size counts
-
-    def make(original):
-        def wrapper(*args, **kwargs):
-            if len(args) > at and type(args[at]) is np.ndarray and args[at].size < kernels.MIN_LONG:
-                return original(*args, **kwargs)
-            try:
-                found = fast(original, *args, **kwargs)
-            except Exception:  # the original reports it
-                found = None
-            return original(*args, **kwargs) if found is None else found
-
-        return wrapper
-
-    return make
+    return Routed(original, large, at, kernels.MIN_LONG, fast is kernels.sort)
 
 
 FUNCTIONS = {
@@ -89,7 +84,7 @@ def install(keep: int = memory.KEEP) -> None:
         parallelize(ufunc, grain)
         _undo.append(functools.partial(restore, ufunc))
     for name, fast in FUNCTIONS.items():
-        _patch(np, name, _routed(fast))
+        _patch(np, name, fast)
 
 
 def uninstall() -> None:
