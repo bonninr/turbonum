@@ -172,7 +172,7 @@ def splits(monkeypatch, module, f):
     return sum(done)
 
 
-@pytest.mark.parametrize("name", ["median", "sort", "sort_kind", "argsort", "interp", "searchsorted"])
+@pytest.mark.parametrize("name", ["median", "sort_kind", "argsort", "interp", "searchsorted"])
 def test_rows_are_split(name, monkeypatch):
     x = np.nan_to_num(_values(np.dtype("f8"))[:600_000].reshape(600, 1000))
     turbonum.install()
@@ -502,6 +502,14 @@ def test_kernels_run(name, monkeypatch):
             assert (KERNELS[name] in watched.used) == (case != "below"), (dtype, case)
 
 
+def test_rows_kernel_runs(monkeypatch):
+    watched = Watched(turbonum._core)
+    turbonum.install()
+    monkeypatch.setattr(turbonum.kernels, "_core", watched)
+    np.sort(_values(np.dtype("f8"))[:600_000].reshape(600, 1000))
+    assert "sort_rows" in watched.used
+
+
 def test_quantiles_of_rows_are_split(monkeypatch):
     x = _cases("f8")["table"]
     turbonum.install()
@@ -648,3 +656,148 @@ def test_zeros_from_many_threads():
     [j.start() for j in jobs]
     [j.join(60) for j in jobs]
     assert not bad and not any(j.is_alive() for j in jobs)
+
+
+def _short_cases(dtype, n):
+    r = rng.random(n)
+    info = np.finfo(dtype) if dtype[0] == "f" else np.iinfo(dtype)
+    low, high = np.array(info.min, dtype), np.array(info.max, dtype)
+    yield "even", (r * 1e6).astype(dtype)
+    yield "crowded", np.exp(r * 13).astype(dtype)
+    yield "few", (r * 5).astype(dtype)
+    yield "rising", np.arange(n).astype(dtype)
+    yield "falling", np.arange(n)[::-1].astype(dtype)
+    yield "equal", np.full(n, 3, dtype)
+    yield "ends", np.where(r < 0.5, low, high)
+    yield "outlier", np.where(np.arange(n) == n // 2, high, (r * 1e3).astype(dtype))
+    if dtype[0] == "f":
+        yield "normal", rng.standard_normal(n).astype(dtype)
+        yield "tiny", (r * 1e3).astype(dtype) * info.smallest_subnormal
+        yield "missing", np.where(r < 0.1, np.nan, r).astype(dtype)
+        yield "zeros", np.where(r < 0.3, -0.0, np.where(r < 0.6, 0.0, r - 0.8)).astype(dtype)
+        yield "minus_zeros", np.where(r < 0.3, -0.0, r - 0.8).astype(dtype)
+        yield "infinite", np.where(r < 0.1, np.inf, np.where(r < 0.2, -np.inf, r)).astype(dtype)
+
+
+@pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "i4", "u8", "u4", "f2", "u1"])
+def test_short_sorts(dtype):
+    for n in [*range(70), 100, 255, 256, 257, 1000, 2047, 2048, 2049, 4096, 4097, 9000]:
+        for name, x in _short_cases(dtype, n) if dtype not in ("f2", "u1") else [("even", (rng.random(n) * 99).astype(dtype))]:
+            compare(lambda: np.sort(x), f"{name} {n}")
+    turbonum.install()
+    x = rng.random(1000).astype(dtype)
+    before = x.copy()
+    found = np.sort(x)
+    assert found.flags.owndata and found.flags.writeable and x.tobytes() == before.tobytes()
+
+
+@pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "u4"])
+def test_sorted_rows(dtype):
+    for length in (10, 1000, 5000):
+        for name, x in _short_cases(dtype, 200_000):
+            rows = x[: len(x) // length * length].reshape(-1, length)
+            for kind in (None, "stable"):
+                compare(lambda: np.sort(rows, kind=kind), f"{name} {length} {kind}")
+                compare(lambda: np.sort(np.asfortranarray(rows), axis=1, kind=kind), f"{name} {length} {kind}")
+
+
+def test_short_calls():
+    """Whatever the callable passes on: names, positions, methods."""
+    x = rng.random(1000)
+    calls = {
+        "word": lambda: np.sort(a=x),
+        "axis": lambda: np.sort(x, axis=0),
+        "strided": lambda: np.sort(x[::-3]),
+        "swapped": lambda: np.sort(x.astype(">f8")),
+        "unaligned": lambda: np.sort(np.frombuffer(b"\0" + x.tobytes(), np.uint8)[1:].view("f8")),
+        "read_only": lambda: np.sort(np.broadcast_to(x, (1, 1000))[0]),
+        "matrix": lambda: np.sort(x.reshape(10, 100)),
+        "scalar": lambda: np.sort(np.array(1.0)),
+        "nothing": lambda: np.sort(),
+        "too_many": lambda: np.sort(x, 0, None, None, 1),
+        "unknown": lambda: np.sort(x, wrong=1),
+        "lookup": lambda: np.searchsorted(np.arange(9.0), x),
+        "lookup_word": lambda: np.searchsorted(np.arange(9.0), v=x),
+        "bool": lambda: np.sort(x > 0.5),
+        "text": lambda: np.sort(np.array(["b", "a"])),
+    }
+    for name, f in calls.items():
+        compare(f, name)
+    turbonum.install()
+
+    class Holder:
+        order = np.sort
+
+    with pytest.raises(np.exceptions.AxisError):
+        Holder().order()  # bound, as a function would be
+    assert Holder.order is np.sort and "sort" in repr(np.sort)
+
+
+def _exp_cases(n):
+    r = rng.random(n)
+    yield "wide", r * 1500 - 750
+    yield "near", r * 2 - 1
+    yield "tiny", (r - 0.5) * 10.0 ** rng.integers(-320, 0, n)
+    # Next to the places where the reduced argument changes sides.
+    yield "sides", rng.integers(-8000, 8000, n) * np.log(2) / 8 * (1 + rng.integers(-3, 4, n) * 2.0**-52)
+    yield "round", rng.integers(-5600, 5600, n) / 8
+    yield "mixed", np.where(r < 0.1, np.nan, np.where(r < 0.2, np.inf, np.where(r < 0.3, 0.0, np.where(r < 0.4, -1e9, r))))
+    yield "zeros", np.zeros(n)
+    yield "missing", np.full(n, np.nan)
+
+
+@pytest.mark.parametrize("n", [1, 7, 8, 9, 255, 256, 257, 1000, 100_003, 1_500_001])
+def test_exp(n):
+    for name, x in _exp_cases(n):
+        compare(lambda: np.exp(x), name)
+        compare(lambda: (lambda y: np.exp(y, out=y))(x.copy()), f"{name} in place")
+        compare(lambda: np.exp(x[::2]), f"{name} strided")
+        compare(lambda: (lambda y: np.exp(y[:-1], out=y[1:]))(x.copy()), f"{name} overlap")
+
+
+@pytest.mark.parametrize("raising", ["under", "over", "invalid"])
+def test_exp_flags(raising):
+    for n in (300, 200_000):
+        for name, x in _exp_cases(n):
+            def f():
+                with np.errstate(all="ignore", **{raising: "raise"}):
+                    return np.exp(x)
+            compare(f, name)
+
+
+HUGE = {
+    "add": lambda x, y: x + y,
+    "scale_and_add": lambda x, y: x * 2.5 + y,
+    "sqrt": lambda x, y: np.sqrt(x),
+    "exp": lambda x, y: np.exp(x),
+    "less": lambda x, y: np.maximum(x, y),
+    "to_wide": lambda x, y: np.add(x.view("i8"), 1.5),
+    "offset": lambda x, y: np.add(x[1:], y[:-1], out=np.zeros(len(x) + 6)[3 : len(x) + 2]),
+    "unaligned": lambda x, y: np.add(x, y, out=np.zeros(8 * len(x) + 8, np.uint8)[1:-7].view("f8")),
+    "in_place": lambda x, y: np.add(x, y, out=x.copy()),
+    "where": lambda x, y: np.where(x > 0.5, x, y),
+    "cumsum": lambda x, y: np.cumsum(x.view("i8")),
+}
+
+
+@pytest.mark.parametrize("name", HUGE)
+def test_past_the_cache(name):
+    """Longer than the last-level cache of most processors."""
+    x, y = rng.random(6_000_011), rng.random(6_000_011)
+    compare(lambda: HUGE[name](x, y), name)
+
+
+@pytest.mark.parametrize("n", [65_536, 65_537, 131_071, 1_000_003])
+def test_cumsum_wraps(n):
+    x = rng.integers(-(2**63), 2**63 - 1, n)
+    compare(lambda: np.cumsum(x), n)
+
+
+@pytest.mark.parametrize("values", [1, 5000, 10**6, 2**60])
+def test_unique_numbers(values):
+    for dtype in ("i8", "f8", "u4"):
+        x = rng.integers(0, values, 700_001, endpoint=True).astype(dtype)
+        for counts in (False, True):
+            compare(lambda: np.unique(x, return_counts=counts), f"{dtype} {counts}")
+    turbonum.install()
+    assert np.unique(rng.random(300_000)).flags.writeable

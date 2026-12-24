@@ -15,6 +15,7 @@ Status: draft. Tested on Windows x64 with Python 3.13 and numpy 2.5.
 - **Long arrays**: `np.sort`, `np.argsort`, `np.unique`, `np.isin`, `np.median`, `np.nanmedian`, `np.percentile`, `np.quantile`, `np.nonzero`, `np.where`, `np.bincount` and integer `np.cumsum`, on kernels of their own for 32-bit and 64-bit numbers.
 - **Rows of a matrix**: `np.median`, `np.percentile`, `np.quantile`, `np.sort` and `np.argsort` along the last axis.
 - **Lookups**: `np.interp` and `np.searchsorted`.
+- **Short arrays**: `np.sort` and `np.exp` of 64-bit numbers from a few items on, on processors with AVX2.
 
 Speed-up over numpy 2.5.5, 2,000,000 values, 8 threads on an 8-core i7-9700 with other programs running, 100 % CPU load (`python bench/bench.py 2000000 3`). float64 unless noted; `ids` are integers below 1000:
 
@@ -55,13 +56,15 @@ numpy has an official call to replace one of the inner loops of a ufunc (`PyUFun
 
 Rules that keep results identical:
 
-- numpy's code computes every floating-point value; turbonum only decides which thread runs it. The kernels compare, count and move values.
-- Sorting deals the values out to ranges that fit in a core's cache; numpy's own sort then orders each range.
+- numpy's code computes every floating-point value; turbonum only decides which thread runs it. The kernels compare, count and move values. The one exception is `exp`, below.
+- `exp` of float64 with glibc on processors with AVX2: turbonum computes the value with an error below 0.005 units in the last place. The C library errs by less than 0.512 units, so wherever the exact value is further than that from the middle between two floating-point numbers, both round to the same one. The other places, about 4 %, go to numpy's own loop.
+- Sorting deals the values out to ranges that fit in a core's cache; numpy's own sort then orders each range. Up to 4096 numbers of 64 bits that are spread out evenly enough take two rounds of a radix sort by their place between the lowest and the highest.
 - Percentiles and medians use numpy's formula; a kernel looks up the values that the formula asks for.
 - Where numpy's order of equal items depends on its algorithm, numpy does the work: ties in the default `argsort`, zeros of both signs, NaNs with different bits.
 - Reductions, accumulations and overlapping memory run in one piece.
 - Floating-point flags of all threads are merged, so `np.errstate` warnings and errors are unchanged.
 - Functions replaced at Python level run again in one piece when a piece raises or warns.
+- Results that do not fit in the last-level cache are computed a block at a time and written past it, which saves reading the memory they replace.
 - Small inputs, strided arrays, subclasses, other types, `out=` and unusual arguments go straight to numpy.
 
 `turbonum.split` is the shared part for libraries of the same family.
