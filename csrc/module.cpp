@@ -230,11 +230,9 @@ double from_library(turbo::Math f, double x, double y) {
 
 // The kernel for a loop, if there is one and it gives the same bits.
 //
-// glibc states the errors of its functions since 2.28, and the kernels count
-// on them. numpy has loops of its own for processors with AVX-512, which round
-// some numbers the other way, too seldom for a comparison of results to show it.
-// So numpy's loop has to agree with the C library everywhere, also where the
-// rounding is in doubt and any other loop would soon differ.
+// The kernels count on the errors that glibc states. numpy has loops of its own
+// for some processors, with other errors: its loop has to agree with the C
+// library everywhere, also where the rounding is in doubt.
 turbo::MathLoop find_math(const Loop& f, const char* name, const int* types, void* data, turbo::Math& kind) {
   using turbo::Math;
   static constexpr std::pair<const char*, Math> kNames[] = {
@@ -244,9 +242,7 @@ turbo::MathLoop find_math(const Loop& f, const char* name, const int* types, voi
   const auto* at = std::find_if(std::begin(kNames), std::end(kNames), [&](const auto& k) { return std::strcmp(k.first, name) == 0; });
   if (at == std::end(kNames) || !std::all_of(types, types + f.nargs, [](int t) { return t == NPY_DOUBLE; })) return nullptr;
   kind = at->second;
-#if !defined(__GLIBC__) || (__GLIBC__ == 2 && __GLIBC_MINOR__ < 28)
-  if (kind < Math::fmod) return nullptr;
-#endif
+  if (kind < Math::fmod && !turbo::library_is_known(kind)) return nullptr;
 #ifdef TURBO_X86
   if (kind < Math::fmod && !turbo::vector_code()) return nullptr;
 #endif
@@ -348,17 +344,8 @@ int restore(const py::object& ufunc) {
   return count;
 }
 
-// Whether the C library's exp is as exact as its kernel wants it.
-bool exp_agrees() {
-#if defined(__GLIBC__) && (__GLIBC__ > 2 || __GLIBC_MINOR__ >= 28)
-  return turbo::vector_code_any();
-#else
-  return false;
-#endif
-}
-
 void plain_exp(const double* x, std::int64_t n, double* out) {
-  static const turbo::MathLoop fast = exp_agrees() ? turbo::math_loop(turbo::Math::exp) : nullptr;
+  static const turbo::MathLoop fast = turbo::library_is_known(turbo::Math::exp) ? turbo::math_loop(turbo::Math::exp) : nullptr;
   constexpr std::int64_t kBlock = turbo::kMathBlock;
   int open[kBlock];
   double kept[kBlock];

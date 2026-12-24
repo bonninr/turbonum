@@ -74,7 +74,7 @@ numpy has an official call to replace one of the inner loops of a ufunc (`PyUFun
 Rules that keep results identical:
 
 - numpy's code computes every floating-point value; turbonum decides which thread runs it. The kernels compare, count and move values. The exceptions follow, all for float64 on processors with AVX2 and FMA.
-- `exp`, `log`, `sin`, `cos`, `arctan`, `power` and `arctan2` with glibc: turbonum computes the value with some 60 bits. The C library errs by less than 0.57 units in the last place, so wherever the exact value is further than that from the middle between two floating-point numbers, both round to the same one. The other places, 4 to 14 %, go to numpy's own loop, as do infinities, NaN and very large or small numbers.
+- `exp`, `log`, `sin`, `cos`, `arctan`, `power` and `arctan2` with glibc 2.29 or later: turbonum computes the value with some 60 bits. The C library errs by less than 0.57 units in the last place, so wherever the exact value is further than that from the middle between two floating-point numbers, both round to the same one. The other places, 4 to 14 %, go to numpy's own loop, as do infinities, NaN and very large or small numbers.
 - `fmod`, `remainder` and `floor_divide` are exact: the quotient and the rest come from one division and a fused product.
 - Each of these kernels is compared with numpy's loop on 4096 values before its first use, and left out if a bit differs.
 - Sorting deals the values out to ranges that fit in a core's cache. Up to 4096 numbers of 64 bits that are spread out evenly enough get a cell each, by their place between the lowest and the highest.

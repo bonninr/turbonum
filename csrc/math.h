@@ -22,4 +22,7 @@ using MathLoop = int (*)(const double* x, const double* y, int n, double* out, i
 // nullptr if there is none for this processor. TURBONUM_SIMD=basic turns them off.
 MathLoop math_loop(Math f);
 
+// Whether the C library errs by no more than the kernels up to arctan2 count on.
+bool library_is_known(Math f);
+
 }  // namespace turbo
