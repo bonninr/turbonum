@@ -534,3 +534,21 @@ def test_long_identity():
         assert pickle.loads(pickle.dumps(replaced)) is replaced
     turbonum.uninstall()
     assert all(getattr(np, name) is original for name, original in before.items())
+
+
+@pytest.mark.parametrize("dtype", ["i8", "i4"])
+@pytest.mark.parametrize("value", ["min", "quarter", "below"])
+def test_bincount_limits(dtype, value):
+    x = rng.integers(0, 99, 200_000).astype(dtype)
+    x[7] = {"min": np.iinfo(dtype).min, "quarter": len(x) // 4, "below": len(x) // 4 - 1}[value]
+    check(lambda: np.bincount(x))
+
+
+@pytest.mark.parametrize("dtype", ["i8", "i4"])
+def test_bincount_largest(dtype):
+    # numpy 2.5.5 writes outside its memory for the largest int64, so only the
+    # kernel is asked: it must leave such an array alone.
+    x = np.zeros(200_000, dtype=dtype)
+    x[7] = np.iinfo(dtype).max
+    assert turbonum._core.bincount(x, 0) is None
+    assert turbonum._core.bincount(np.zeros(200_000, dtype=dtype), 0) is not None

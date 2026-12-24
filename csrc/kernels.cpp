@@ -159,8 +159,9 @@ py::object bincount_array(const py::array& a, i64 least) {
     const T* v = data<T>(a);
     const i64 n = a.size();
     const auto range = without_gil([&] { return extent(v, n); });
+    // The largest value first: one more than the largest integer wraps around.
+    if (range.first < 0 || range.second >= n / 4 || least > n / 4) return py::none();
     const i64 size = std::max<i64>(least, static_cast<i64>(range.second) + 1);
-    if (range.first < 0 || size > n / 4) return py::none();
     py::array out = fresh(NPY_INTP, size);
     i64* to = target<i64>(out);
     without_gil([&] {
