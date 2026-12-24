@@ -337,7 +337,10 @@ def same(expected, found, where):
             same(a, b, where)
     elif isinstance(expected, (np.ndarray, np.generic)):
         assert expected.dtype == found.dtype and expected.shape == found.shape, where
-        assert expected.tobytes() == found.tobytes(), where
+        if expected.dtype.char in "gG":  # some of its bytes are never written
+            assert np.array_equal(expected, found, equal_nan=True), where
+        else:
+            assert expected.tobytes() == found.tobytes(), where
     else:
         assert expected == found, where
 

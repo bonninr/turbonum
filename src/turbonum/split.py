@@ -18,6 +18,10 @@ from . import _core
 
 __all__ = ["bounds", "in_worker", "pieces", "rows"]
 
+# More Python threads than this wait for the interpreter's lock and for each
+# other longer than they compute: on 16 cores, 16 are slower than 8.
+MOST = 8
+
 _local = threading.local()
 _lock = threading.Lock()
 _pool = None
@@ -39,7 +43,7 @@ def _run(job, *args):
 
 def bounds(n: int, most: int | None = None) -> list[tuple[int, int]]:
     """n rows cut into one range per thread (at most `most`)."""
-    count = max(1, min(n, _core.threads(), most or n))
+    count = max(1, min(n, _core.threads(), MOST, most or n))
     return [(n * t // count, n * (t + 1) // count) for t in range(count)]
 
 
