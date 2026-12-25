@@ -7,6 +7,13 @@ from turbonum import _core
 
 SIZES = [1 << 14, 16_385, 100_003, (300, 777), (3, 7, 5_000), 700_001]
 DRAWS = {
+    "exponential": lambda g, n: g.exponential(3.7, n),
+    "exponential_names": lambda g, n: g.exponential(size=n),
+    "exponential_none": lambda g, n: g.exponential(0.0, n),
+    "exponential_below": lambda g, n: g.exponential(-0.0, n),
+    "exponentials": lambda g, n: g.exponential([2.0], n),
+    "standard_exponential": lambda g, n: g.standard_exponential(n),
+    "standard_exponential_inv": lambda g, n: g.standard_exponential(n, method="inv"),
     "random": lambda g, n: g.random(n),
     "random_f4": lambda g, n: g.random(n, np.float32),
     "uniform": lambda g, n: g.uniform(-3, 2.5, n),
@@ -89,6 +96,11 @@ def test_interpolation_in_order():
 
 
 OLD = {
+    "exponential": lambda g, n: g.exponential(3.7, n),
+    "exponential_one": lambda g, n: g.exponential(size=n),
+    "exponential_none": lambda g, n: g.exponential(0, n),
+    "exponential_below": lambda g, n: g.exponential(-1, n),
+    "standard_exponential": lambda g, n: g.standard_exponential(n),
     "rand": lambda g, n: g.rand(*n) if type(n) is tuple else g.rand(n),
     "random_sample": lambda g, n: g.random_sample(n),
     "random": lambda g, n: g.random(n),

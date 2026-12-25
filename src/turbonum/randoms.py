@@ -74,7 +74,15 @@ def integers(generator, low, high=None, size=None, dtype=np.int64, endpoint=Fals
     return _draw(generator, kinds[dtype], size, low, spread)
 
 
-METHODS = {f.__name__: f for f in (random, uniform, standard_normal, normal, integers)}
+def exponential(generator, scale=1.0, size=None):
+    return _draw(generator, 4, size, 0.0, float(scale)) if _number(scale) and math.copysign(1, scale) > 0 else None
+
+
+def standard_exponential(generator, size=None, dtype=np.float64, method="zig", out=None):
+    return _draw(generator, 4, size, 0.0, 1.0) if out is None and dtype in (np.float64, float) and method == "zig" else None
+
+
+METHODS = {f.__name__: f for f in (random, uniform, standard_normal, normal, integers, exponential, standard_exponential)}
 
 
 def _draw_old(generator, what, size, low, spread):
@@ -132,7 +140,15 @@ def _randint(generator, low, high=None, size=None, dtype=int):
     return _draw_old(generator, 2 if info.bits == 64 else 3, size, low, spread)
 
 
-OLD_METHODS = {f.__name__[1:]: f for f in (_random_sample, _rand, _uniform, _standard_normal, _randn, _normal, _randint)}
+def _exponential(generator, scale=1.0, size=None):
+    return _draw_old(generator, 4, size, 0.0, float(scale)) if _number(scale) and math.copysign(1, scale) > 0 else None
+
+
+def _standard_exponential(generator, size=None):
+    return _draw_old(generator, 4, size, 0.0, 1.0)
+
+
+OLD_METHODS = {f.__name__[1:]: f for f in (_random_sample, _rand, _uniform, _standard_normal, _randn, _normal, _randint, _exponential, _standard_exponential)}
 
 
 def take():

@@ -104,6 +104,22 @@ struct Piece {
   std::int32_t starts[kStarts];
 };
 
+// One exponential number.
+inline double exponential(Pcg& g, i64& at) {
+  using namespace ziggurat;
+  for (;;) {
+    u64 r = g.next() >> 3;
+    ++at;
+    const auto k = static_cast<std::size_t>(r & 0xff);
+    r >>= 8;
+    const double x = static_cast<double>(r) * kExpWidth[k];
+    if (r < kExpInside[k]) [[likely]] return x;
+    ++at;
+    if (k == 0) return kExpEnd - std::log1p(-g.unit());
+    if ((kExpHeight[k - 1] - kExpHeight[k]) * g.unit() + kExpHeight[k] < std::exp(-x)) return x;
+  }
+}
+
 // Values made of one draw or more, n of them. Make(g, at) gives the next one.
 template <class T, class Make>
 Pcg fill(Pcg from, i64 n, T* out, const Make& make) {
@@ -374,17 +390,18 @@ py::array empty(const std::vector<npy_intp>& shape, int type) {
 }
 
 // What: 0 low + range * unit, 1 low + range * normal, 2 and 3 whole numbers of
-// 64 and 32 bits, low up to low + range. Gives the values and the state after them.
+// 64 and 32 bits, low up to low + range, 4 range * exponential. Gives the values and the state after them.
 py::object draw(int what, u64 high, u64 low, u64 inc_high, u64 inc_low, bool has, u32 kept, const std::vector<npy_intp>& shape, py::object lowest, py::object range) {
 #ifdef TURBO_RANDOM
   npy_intp n = 1;
   for (npy_intp k : shape) n *= k;
   Pcg g{static_cast<u128>(high) << 64 | low, static_cast<u128>(inc_high) << 64 | inc_low};
-  py::array out = empty(shape, what < 2 ? NPY_DOUBLE : what == 2 ? NPY_INT64 : NPY_INT32);
+  const bool real = what < 2 || what == 4;
+  py::array out = empty(shape, real ? NPY_DOUBLE : what == 2 ? NPY_INT64 : NPY_INT32);
   void* to = PyArray_DATA(reinterpret_cast<PyArrayObject*>(out.ptr()));
-  const double a = what < 2 ? lowest.cast<double>() : 0, b = what < 2 ? range.cast<double>() : 0;
-  const i64 off = what < 2 ? 0 : lowest.cast<i64>();
-  const u32 most = what < 2 ? 0 : range.cast<u32>();
+  const double a = real ? lowest.cast<double>() : 0, b = real ? range.cast<double>() : 0;
+  const i64 off = real ? 0 : lowest.cast<i64>();
+  const u32 most = real ? 0 : range.cast<u32>();
   {
     const py::gil_scoped_release free;
     if (what == 0) {
@@ -401,6 +418,8 @@ py::object draw(int what, u64 high, u64 low, u64 inc_high, u64 inc_low, bool has
     } else if (what == 1) {
       if (a == 0 && b == 1 && std::signbit(a)) g = fill(g, n, static_cast<double*>(to), [](Pcg& p, i64& at) { return normal(p, at); });
       else g = fill(g, n, static_cast<double*>(to), [a, b](Pcg& p, i64& at) { return a + b * normal(p, at); });
+    } else if (what == 4) {
+      g = fill(g, n, static_cast<double*>(to), [b](Pcg& p, i64& at) { return b * exponential(p, at); });
     } else if (what == 2) {
       integers<i64>(g, has, kept, most, off, n, static_cast<i64*>(to));
     } else {
@@ -422,11 +441,12 @@ py::object draw_old(int what, const py::array_t<u32, py::array::c_style>& key, i
   Twister g{std::vector<u32>(key.data(), key.data() + kWords), pos, has, kept};
   npy_intp n = 1;
   for (npy_intp k : shape) n *= k;
-  py::array out = empty(shape, what < 2 ? NPY_DOUBLE : what == 2 ? NPY_INT64 : NPY_INT32);
+  const bool real = what < 2 || what == 4;
+  py::array out = empty(shape, real ? NPY_DOUBLE : what == 2 ? NPY_INT64 : NPY_INT32);
   void* to = PyArray_DATA(reinterpret_cast<PyArrayObject*>(out.ptr()));
-  const double a = what < 2 ? lowest.cast<double>() : 0, b = what < 2 ? range.cast<double>() : 0;
-  const i64 off = what < 2 ? 0 : lowest.cast<i64>();
-  const u32 most = what < 2 ? 0 : range.cast<u32>();
+  const double a = real ? lowest.cast<double>() : 0, b = real ? range.cast<double>() : 0;
+  const i64 off = real ? 0 : lowest.cast<i64>();
+  const u32 most = real ? 0 : range.cast<u32>();
   using Read = std::pair<i64, i64>;
   {
     const py::gil_scoped_release free;
@@ -464,6 +484,12 @@ py::object draw_old(int what, const py::array_t<u32, py::array::c_style>& key, i
           }
           return Read{made, i};
         });
+    } else if (what == 4) {
+      twist<2, 1>(g, n, static_cast<double*>(to), 1.0, [&](const u32* w, i64 units, double* o, i64 limit) {
+        const i64 some = std::min(units, limit);
+        for (i64 i = 0; i < some; ++i) o[i] = b * -std::log(1.0 - unit_of(w[2 * i], w[2 * i + 1]));
+        return Read{some, some};
+      });
     } else {
       u32 mask = most;
       for (int s = 1; s < 32; s *= 2) mask |= mask >> s;
@@ -529,13 +555,15 @@ bool many(PyObject* size) {
 template <int I>
 PyObject* drawn(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names);
 
-Drawn g_drawn[] = {{{"random", &drawn<0>}, 0}, {{"uniform", &drawn<1>}, 2}, {{"standard_normal", &drawn<2>}, 0}, {{"normal", &drawn<3>}, 2}, {{"integers", &drawn<4>}, 2}};
+Drawn g_drawn[] = {{{"random", &drawn<0>}, 0}, {{"uniform", &drawn<1>}, 2}, {{"standard_normal", &drawn<2>}, 0}, {{"normal", &drawn<3>}, 2}, {{"integers", &drawn<4>}, 2},
+                   {{"exponential", &drawn<5>}, 1}, {{"standard_exponential", &drawn<6>}, 0}};
 
 template <int I>
 PyObject* drawn_old(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names);
 
 Drawn g_old[] = {{{"random_sample", &drawn_old<0>}, 0}, {{"rand", &drawn_old<1>}, -1}, {{"uniform", &drawn_old<2>}, 2}, {{"standard_normal", &drawn_old<3>}, 0},
-                 {{"randn", &drawn_old<4>}, -1}, {{"normal", &drawn_old<5>}, 2}, {{"randint", &drawn_old<6>}, 2}};
+                 {{"randn", &drawn_old<4>}, -1}, {{"normal", &drawn_old<5>}, 2}, {{"randint", &drawn_old<6>}, 2},
+                 {{"exponential", &drawn_old<7>}, 1}, {{"standard_exponential", &drawn_old<8>}, 0}};
 
 PyObject* draw_or_pass_on(const Drawn& d, PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
   if (d.size_at < 0) {
