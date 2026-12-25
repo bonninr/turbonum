@@ -161,7 +161,9 @@ using turbo::goes_past, turbo::run_past, turbo::run_piece;
 
 void run_loop(const Loop& f, char** args, const npy_intp* dims, const npy_intp* steps, void* data) {
   const npy_intp n = dims[0], grain = f.grain.load(std::memory_order_relaxed);
-  const npy_intp worth = n - grain < grain ? 1 : n / grain;
+  bool close = n < f.alone.load(std::memory_order_relaxed);
+  for (int i = 0; i < f.nargs && close; ++i) close = steps[i] == 0 || steps[i] == f.sizes[static_cast<std::size_t>(i)];
+  const npy_intp worth = close || n - grain < grain ? 1 : n / grain;
   // More pieces than threads: a thread that shares its core takes fewer.
   const npy_intp tasks = worth < 2 || turbo::threads() < 2 ? 1 : turbo::evenly(std::min<npy_intp>(worth, 4 * turbo::threads()));
   // numpy lets go of the GIL for long loops; a loop may want it to warn, so
@@ -290,6 +292,11 @@ turbo::MathLoop find_math(const Loop& f, const char* name, const int* types, voi
   return same ? tried.math : nullptr;
 }
 
+// Threads leave the result of a light loop in pieces in the caches of several
+// cores, and who reads it next pays more for that than they saved: a call by
+// itself takes them from this many bytes of its largest type on, as a sum does.
+constexpr npy_intp kAlone = 12 << 18;
+
 // Replaces every loop over plain numbers; returns the slots taken.
 //
 // `light`: the loop does little more than read and write, so what counts are
@@ -332,10 +339,14 @@ std::vector<int> parallelize(const py::object& ufunc, npy_intp grain, bool light
     } else if (f.original != u->functions[k]) {
       continue;  // somebody else replaced it since
     }
-    npy_intp bytes = 0;
-    for (int i = 0; i < f.nargs; ++i) bytes += f.sizes[static_cast<std::size_t>(i)];
+    npy_intp bytes = 0, widest = 0;
+    for (int i = 0; i < f.nargs; ++i) {
+      bytes += f.sizes[static_cast<std::size_t>(i)];
+      widest = std::max(widest, f.sizes[static_cast<std::size_t>(i)]);
+    }
     const npy_intp own = light ? std::max<npy_intp>(1, grain * 24 / bytes) : grain;
     f.grain = own;
+    f.alone = light && widest >= 4 ? kAlone / std::min<npy_intp>(widest, 8) : 0;
     f.least = f.math ? kLeastMath : own;
     if (PyUFunc_ReplaceLoopBySignature(u, kEntries[static_cast<std::size_t>(slot)], types, nullptr) == 0)
       taken.push_back(slot);

@@ -423,13 +423,15 @@ struct Plan {
 bool evaluate(const Tree& tree, PyArrayObject* result) {
   const Plan plan(tree, result);
   std::array<std::atomic<int>, kNodes> raised{};
-  double worth = 0;
+  double worth = 0, far = 0;
   for (const Node& n : tree.nodes) worth += static_cast<double>(tree.total) / static_cast<double>(n.loop ? n.loop->grain.load(std::memory_order_relaxed) : npy_intp{1} << 16);
   // Items that lie apart bring a line of the cache each.
-  const auto apart = [&](npy_intp step, npy_intp size) { worth += static_cast<double>(tree.total) * static_cast<double>(std::clamp<npy_intp>(std::abs(step), size, 64) - size) / (1 << 18); };
+  const auto apart = [&](npy_intp step, npy_intp size) { far += static_cast<double>(tree.total) * static_cast<double>(std::clamp<npy_intp>(std::abs(step), size, 64) - size) / (1 << 18); };
   for (std::size_t j = 0; j < tree.leaves.size(); ++j)
     if (!tree.leaves[j].constant) apart(plan.steps[j][static_cast<std::size_t>(plan.axes - 1)], tree.leaves[j].size);
   apart(plan.out[static_cast<std::size_t>(plan.axes - 1)], tree.nodes.back().size);
+  const Loop* only = tree.nodes.size() == 1 ? tree.nodes[0].loop : nullptr;
+  worth = only && far == 0 && tree.total < only->alone.load(std::memory_order_relaxed) ? 1 : worth + far;
   const npy_intp unit = plan.rows || plan.lines() >= 4 * threads() ? plan.line : 64;
   const npy_intp units = tree.total / unit;
   npy_intp pieces = threads() < 2 || is_inline() ? 1 : evenly(std::clamp<npy_intp>(static_cast<npy_intp>(worth), 1, 3 * threads()));

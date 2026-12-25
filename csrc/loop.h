@@ -19,6 +19,7 @@ struct Loop {
   const PyUFuncObject* ufunc = nullptr;  // with `index`, the loop this slot belongs to for good
   int index = 0, nin = 0, nargs = 0;
   std::atomic<npy_intp> grain{0};  // fewest elements worth a thread
+  std::atomic<npy_intp> alone{0};  // of fewer than these, side by side, a call by itself stays on one core
   std::atomic<npy_intp> least{0};  // of fewer than these numpy's loop does all, at once
   std::array<npy_intp, kMaxArgs> sizes{};
   MathLoop math = nullptr;  // gives the same values, but for the places it names

@@ -504,3 +504,27 @@ def test_products(seed):
         if a.dtype == b.dtype:
             both(lambda a, b: np.matmul(a, b, out=np.zeros((*stack, n, m), kind).swapaxes(-1, -2)), [a, b], about)
     assert _core.products() > done
+
+
+@pytest.mark.parametrize("n", [100_000, 393_215, 393_216, 786_431, 786_432])
+@pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "u1"])
+def test_a_light_call_by_itself_around_its_least_size(n, dtype):
+    r = np.random.default_rng(n)
+    x, y = (r.integers(0, 200, n).astype(dtype) for _ in "ab")
+    if dtype[0] == "f":
+        x[r.integers(0, n, 9)] = [np.nan, np.inf, -np.inf, -0.0, 1e30, np.finfo(dtype).max, 1e-30, 0, 1]
+    wide, fold = np.repeat(x, 2), n // 4
+    calls = [
+        lambda: x**2,
+        lambda: x + y,
+        lambda: x * 2,
+        lambda: x > y,
+        lambda: (x**2).mean(),
+        lambda: (x + y).sum(),
+        lambda: wide[::2] - y,
+        lambda: np.add(x, y, out=np.empty(n, "f8")),
+        lambda: x[: fold * 4].reshape(4, fold) + y[:fold],
+        lambda: x[: fold * 4].reshape(4, fold).T + y[: fold * 4].reshape(fold, 4),
+    ]
+    for k, f in enumerate(calls):
+        both(f, (), (n, dtype, k))

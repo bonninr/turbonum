@@ -463,6 +463,12 @@ PyObject* whole(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* nam
   if (waiting() && !settle_all()) return no(18);
   if (!large) return no(5);
   if (!r.loop || total < 2 * r.loop->grain.load(std::memory_order_relaxed)) return no(7);
+  if (total < r.loop->alone.load(std::memory_order_relaxed)) {
+    int flags = NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_F_CONTIGUOUS;
+    for (int i = 0; i < nin; ++i)
+      if (PyArray_Check(args[i])) flags &= PyArray_FLAGS(reinterpret_cast<PyArrayObject*>(args[i]));
+    if (flags) return no(7);
+  }
   bool converts = false;
   for (int i = 0; i < nin; ++i) converts = converts || (PyArray_CheckExact(args[i]) && PyArray_NDIM(reinterpret_cast<PyArrayObject*>(args[i])) && !PyArray_EquivTypenums(given[static_cast<std::size_t>(i)], r.types[static_cast<std::size_t>(i)]));
 
