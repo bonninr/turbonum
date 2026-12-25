@@ -247,3 +247,33 @@ def test_days_to_months_and_years():
         _both(lambda: d.astype("datetime64[2D]").astype("datetime64[M]"))
         _both(lambda: d.astype(">M8[D]").astype("datetime64[M]"))
         _both(lambda: x.astype("timedelta64[D]").astype("timedelta64[W]"))
+
+
+@pytest.mark.parametrize("dtype", ["i1", "u1", "i2", "u4", "i4", "i8", "u8", "?", "f8", "M8[D]", ">i4"])
+def test_few_kinds_of_numbers(dtype):
+    r = np.random.default_rng(11)
+    for n in (0, 1, 255, 256, 257, 5000, 70_000):
+        for top in (1, 100, 2**40):
+            x = r.integers(-top, top, n).astype("u8" if dtype == "u8" else "i8").astype(dtype)
+            for v in (x, x[::-1], x[: n // 4 * 4].reshape(4, -1), x[: n // 4 * 4].reshape(4, -1).T):
+                _both(lambda: np.unique(v))
+                _both(lambda: np.unique(v, axis=0))
+                _both(lambda: np.unique(v, False, True))
+                _both(lambda: np.unique(v, sorted=True))
+                _both(lambda: np.unique_values(v))
+
+
+def test_few_kinds_of_odd_numbers():
+    r = np.random.default_rng(12)
+    odd = np.array([0.0, -0.0, np.nan, -np.nan, np.inf, -np.inf, 1.5, -1.5, 5e-324])
+    for dtype in ("f8", "f4", "f2", "c16"):
+        for n in (1, 2, 9, 40, 3000):
+            for some in (odd, odd[[0, 1, 4, 6]], odd[:2], odd[2:3]):
+                x = r.choice(some, n).astype(dtype)
+                _both(lambda: np.unique(x))
+                _both(lambda: np.unique(x, equal_nan=False))
+                _both(lambda: np.unique(x.reshape(-1, 1)))
+    _both(lambda: np.unique(np.array(3)))
+    _both(lambda: np.unique(np.array(3.5)))
+    _both(lambda: np.unique([3, 1, 3]))
+    _both(lambda: np.unique(np.arange(12).reshape(3, 4).T))

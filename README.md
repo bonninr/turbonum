@@ -28,7 +28,8 @@ In a chain of operations, on Python 3.13:
 - **Products**: whole numbers and booleans in `@`, `np.matmul` and `np.dot`; stacks of matrices times vectors; `np.einsum`, `np.add.outer`, `np.convolve` and `np.correlate`.
 - **Fourier transforms** of many lines: `np.fft.fft`, `rfft` and their inverses.
 - **Text**: `np.loadtxt` and `np.savetxt` of numbers, and `np.unique` of short texts.
-- **Many small calls**: operators, `@`, reductions, indexing, `np.roll`, `np.eye`, `np.linalg.inv`, `solve` and `norm`, and random numbers for a few items at a time, by a shorter way to the same loops.
+- **Dates**: days to months and to years with `astype`.
+- **Many small calls**: operators, `@`, reductions, indexing, `np.roll`, `np.eye`, `np.unique` of numbers, `np.linalg.inv`, `solve` and `norm`, and random numbers for a few items at a time, by a shorter way to the same loops.
 - **Random numbers**: `random`, `uniform`, `normal`, `standard_normal`, `integers` and `exponential` of `numpy.random.default_rng()` and of the older functions, with the same sequence and the same state after it.
 - **Counts**: `np.histogram`, `np.digitize`, `np.lexsort`.
 - **Large new arrays**: up to 256 MB of freed arrays stay with the process, so that the next ones need no fresh pages; `turbonum.install(keep=0)` turns this off.
@@ -120,7 +121,7 @@ Rules that keep results identical:
 - Sorting deals the values out to ranges that fit in a core's cache. Up to 4096 numbers of 64 bits that are spread out evenly enough get a cell each, by their place between the lowest and the highest.
 - `argsort` packs the key and the row into 64 bits, so a sort moves half as much memory.
 - `searchsorted` and `interp` find the place in an ordered grid through a table of cells; other grids go to numpy whole.
-- Part k of a loop goes to the same last-level cache every time, so arrays that fit all caches together stay there.
+- Part k of a loop goes to the same last-level cache every time, so arrays that fit all caches together stay there. Loops of more and of fewer parts are cut at the same places between caches.
 - Percentiles and medians use numpy's formula; a kernel looks up the values that the formula asks for.
 - Where numpy's order of equal items depends on its algorithm, numpy does the work: ties in the default `argsort`, zeros of both signs, NaNs with different bits.
 - Sums add up in numpy's order: the axes that stay are shared out among the threads, and a long line of floating-point numbers is cut where numpy's own sum halves it.

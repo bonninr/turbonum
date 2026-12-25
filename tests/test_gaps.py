@@ -124,6 +124,15 @@ def test_histogram_with_range(dtype):
     x = (np.random.default_rng(4).normal(size=200_000) * 60).astype("i8").astype(dtype)
     for bins, span in itertools.product((1, 10, 256, 257), ((0, 256), (0.0, 255.0), (-5, 7.3), (10, 10), (0.5, 1e9), (5, 1), (0, np.nan), (np.float32(0), 3), None)):
         _both(lambda: np.histogram(x, bins, span))
+        _both(lambda: np.histogram(x[:5000], bins, span))
+        _both(lambda: np.histogram(np.zeros(5000, dtype), bins, span))
+    if np.dtype(dtype).kind == "f":
+        for odd in (np.nan, np.inf, -np.inf, 1e300):
+            y = x[:9000] / 7
+            with np.errstate(over="ignore"):
+                y[[0, 77, 8999]] = odd
+            for span in (None, (-3, 3), (0, 1e-300)):
+                _both(lambda: np.histogram(y, 40, span))
 
 
 def test_parts_written_with_a_result():

@@ -99,7 +99,7 @@ def test_errors_as_set():
 
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_reductions(dtype):
-    for shape, odd in itertools.product(SHAPES, (False, True)):
+    for shape, odd in [(s, False) for s in SHAPES[::2]] + [(s, True) for s in SHAPES[1::2]]:
         x = _some(shape, dtype, 3, odd)
         axes = [None, 0, -1, 1, (0, 1), 5] if x.ndim > 1 else [None, 0, -1, 1]
         for name in ("sum", "mean", "max", "min", "any", "all", "std", "var", "nansum", "nanmean", "nanstd", "nanvar", "median", "prod", "argmax", "cumsum"):

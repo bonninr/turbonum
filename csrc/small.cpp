@@ -255,7 +255,51 @@ PyObject* median(PyObject* const* args, Py_ssize_t count, PyObject* names) {
   return made;
 }
 
-const QuickEntry kEntries[] = {{"eye", &eye}, {"roll", &roll}, {"inv", &inverse}, {"solve", &solve}, {"norm", &norm}, {"dot", &dot}, {"median", &median}};
+template <class T>
+npy_intp drop_repeated(T* v, npy_intp n) {
+  npy_intp k = 1;
+  for (npy_intp i = 1; i < n; ++i) {
+    v[k] = v[i];  // k is never past i, and the one before is the last that stayed
+    k += v[k] != v[k - 1];
+  }
+  return k;
+}
+
+// np.unique(a) by numpy's sort, for up to 65535 numbers. For whole ones numpy has
+// a table, which takes longer.
+PyObject* unique(PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  PyArrayObject* a = count == 1 && !names ? array_of(args[0]) : nullptr;
+  if (!a) return nullptr;
+  const int type = PyArray_TYPE(a);
+  const npy_intp n = PyArray_SIZE(a);
+  if (n == 0 || n >= 1 << 16 || !(PyTypeNum_ISINTEGER(type) || type == NPY_FLOAT || type == NPY_DOUBLE) || !PyArray_ISNOTSWAPPED(a) || PyDataType_METADATA(PyArray_DESCR(a))) return nullptr;
+  PyObject* line = PyArray_Flatten(a, NPY_CORDER);
+  if (!line) return nullptr;
+  auto* l = reinterpret_cast<PyArrayObject*>(line);
+  if (PyArray_Sort(l, 0, NPY_QUICKSORT) < 0) return Py_DECREF(line), nullptr;
+  void* v = PyArray_DATA(l);
+  npy_intp many = 0;
+  if (type == NPY_DOUBLE || type == NPY_FLOAT) {
+    const double last = type == NPY_DOUBLE ? static_cast<const double*>(v)[n - 1] : static_cast<double>(static_cast<const float*>(v)[n - 1]);
+    if (last != last) return Py_DECREF(line), nullptr;  // which NaN stays is numpy's to say
+    many = type == NPY_DOUBLE ? drop_repeated(static_cast<double*>(v), n) : drop_repeated(static_cast<float*>(v), n);
+  } else {
+    switch (PyArray_ITEMSIZE(a)) {
+      case 1: many = drop_repeated(static_cast<std::uint8_t*>(v), n); break;
+      case 2: many = drop_repeated(static_cast<std::uint16_t*>(v), n); break;
+      case 4: many = drop_repeated(static_cast<std::uint32_t*>(v), n); break;
+      default: many = drop_repeated(static_cast<std::uint64_t*>(v), n);
+    }
+  }
+  PyArray_Descr* d = PyArray_DESCR(a);
+  Py_INCREF(d);
+  PyObject* made = PyArray_NewFromDescr(&PyArray_Type, d, 1, &many, nullptr, nullptr, 0, nullptr);
+  if (made) std::memcpy(PyArray_DATA(reinterpret_cast<PyArrayObject*>(made)), v, static_cast<std::size_t>(many * PyArray_ITEMSIZE(a)));
+  Py_DECREF(line);
+  return made;
+}
+
+const QuickEntry kEntries[] = {{"eye", &eye}, {"unique", &unique}, {"roll", &roll}, {"inv", &inverse}, {"solve", &solve}, {"norm", &norm}, {"dot", &dot}, {"median", &median}};
 
 int import_ufuncs() {
   import_umath1(-1);

@@ -78,7 +78,7 @@ def _routed(original, fast, quick=""):
         return None if found is kernels.DONE else found
 
     at = 1 if fast in (kernels.searchsorted, kernels.einsum) else 0  # the argument whose size counts
-    least = 1 << 8 if fast in (kernels.dot, kernels.einsum) else kernels.MIN_LONG
+    least = 1 << 8 if fast in (kernels.dot, kernels.einsum) else 1 << 12 if fast is kernels.histogram else kernels.MIN_LONG
     return Routed(original, large, at, least, fast is kernels.sort, quick)
 
 
@@ -114,7 +114,7 @@ FUNCTIONS = {
 # Functions that C++ does alone, by the names it knows them by.
 QUICK = {
     name: name
-    for name in "sum mean max amax min amin any all std var nansum nanmean nanstd nanvar eye roll dot median".split()
+    for name in "sum mean max amax min amin any all std var nansum nanmean nanstd nanvar eye roll dot median unique".split()
 }
 QUICK_LINALG = ("inv", "solve", "norm")
 # Where numpy's own functions look for these.

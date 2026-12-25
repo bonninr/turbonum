@@ -516,7 +516,8 @@ PyObject* reduce(PyObject* self, PyArrayObject* a, PyObject* axis, PyObject* dty
     }
   };
   const npy_intp worth = evenly(std::min<npy_intp>(total * std::min<npy_intp>(PyArray_ITEMSIZE(a), 8) / 8 / kGrain, 3 * threads()));
-  const bool alone = worth < 2 || threads() < 2 || is_inline();
+  // A core adds up some 200,000 numbers before threads that wake have begun.
+  const bool alone = total * std::min<npy_intp>(PyArray_ITEMSIZE(a), 8) / 8 < 6 * kGrain || threads() < 2 || is_inline();
 
   // The axis to cut: one that stays, the outermost with enough to share.
   std::size_t cut = w.axes.size();
