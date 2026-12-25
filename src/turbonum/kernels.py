@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 
 import numpy as np
+from numpy.lib import _histograms_impl
 
 from . import _core, split
 
@@ -108,9 +109,37 @@ def isin(original, element, test_elements, assume_unique=False, invert=False, *,
 def bincount(original, x, /, weights=None, minlength=0):
     if weights is not None or type(minlength) is not int or minlength < 0:
         return None
-    if not _long(x) or x.ndim != 1 or x.dtype.kind != "i":
+    if not _solid(x) or x.ndim != 1 or x.dtype.kind not in "iu" or x.dtype.str == "<u8" or not x.dtype.isnative:
         return None
-    return _core.bincount(x, minlength)
+    found = _core.count_small(x, minlength)
+    return found if found is not None or not _long(x) or x.dtype.kind != "i" else _core.bincount(x, minlength)
+
+
+def histogram(original, a, bins=10, range=None, density=None, weights=None):
+    if not _solid(a) or a.dtype.kind not in "fiu" or a.itemsize > 8 or not a.dtype.isnative or type(bins) is not int or not 0 < bins <= 1 << 16:
+        return None
+    if density or weights is not None or (range is not None and a.dtype != np.float64) or (a.dtype.kind == "f" and a.itemsize < 4):
+        return None
+    a = a.reshape(-1)
+    edges, uniform = _histograms_impl._get_bin_edges(a, bins, range, None)
+    first, last, _ = uniform
+    found = _core.histogram(a, float(first), float(_histograms_impl._unsigned_subtract(last, first)), edges)
+    return None if found is None else (found, edges)
+
+
+def lexsort(original, keys, axis=-1):
+    if type(keys) not in (tuple, list) or not 1 < len(keys) <= 8 or type(axis) is not int or axis not in (0, -1):
+        return None
+    if not all(_solid(k) and k.ndim == 1 and k.dtype.kind in "iu" and k.dtype.isnative and k.size == keys[0].size for k in keys):
+        return None
+    packed = _core.pack(list(keys))
+    if packed is not None:
+        return np.argsort(packed, kind="stable")
+    order = None
+    for key in keys:
+        found = np.argsort(key if order is None else key[order], kind="stable")
+        order = found if order is None else order[found]
+    return order
 
 
 def nonzero(original, a):
@@ -280,3 +309,19 @@ def searchsorted(original, a, v, side="left", sorter=None):
     if v.ndim != 1 or not (a[1:] >= a[:-1]).all() or a[-1] != a[-1]:
         return None
     return split.rows(lambda part: original(a, part, side), v)
+
+
+def roll(original, a, shift, axis=None):
+    if type(a) is not np.ndarray or not a.flags.c_contiguous or a.nbytes < MIN_BYTES // 4:
+        return None
+    if axis is None:
+        if type(shift) is not int:
+            return None
+        found = _core.roll(a.reshape(-1), [shift], [0])
+        return None if found is None else found.reshape(a.shape)
+    shifts, axes = (v if type(v) is tuple else (v,) for v in (shift, axis))
+    if len(shifts) != len(axes) or any(type(v) is not int for v in (*shifts, *axes)):
+        return None
+    if any(not -a.ndim <= k < a.ndim for k in axes):
+        return None
+    return _core.roll(a, shifts, [k % a.ndim for k in axes])

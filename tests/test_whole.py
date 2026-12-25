@@ -257,3 +257,116 @@ def test_reductions_that_go_on_to_numpy():
     bound = np.add.reduce
     turbonum.uninstall()
     assert bound(x, None) == x.sum() and np.add.reduce(x, None) == x.sum()
+
+
+def _shape(r, low, high, most=4):
+    n = int(r.integers(1, most + 1))
+    return [max(1, int(s)) for s in np.exp(r.dirichlet(np.ones(n) * 0.8) * np.log(2 ** r.uniform(low, high)))]
+
+
+def _masked(r, x, share):
+    mask = r.random(x.shape) < share
+    mask = np.asfortranarray(mask) if r.random() < 0.2 else mask
+    value = [0, 1, -1, 2.5, 300, 1e40, np.nan, True, np.float32(3), np.int64(-7), 1j][r.integers(11)]
+
+    def put(a):
+        b = a.copy(order="K")
+        b[mask] = value
+        return b
+
+    def double(a):
+        b = a.copy()
+        b[mask] = b[mask] * 2
+        return b
+
+    rows = mask.reshape(len(x), -1)[:, 0]
+    return [("mask", lambda a: a[mask]), ("rows", lambda a: a[rows]), (("put", value), put), ("double", double)][r.integers(4)]
+
+
+def _places(r, x, share):
+    kind, n = r.choice(list("bBhHiIlLqQ")), len(x)
+    low, high = 0 if kind in "BHILQ" else -min(n, 120), min(n, np.iinfo(kind).max) + (r.random() < 0.08)
+    places = r.integers(low, high, _shape(r, *((8, 17) if x.size // n < 50 else (2, 6)), 3)).astype(kind)
+    return ("places", kind, places.shape), lambda a: a[places]
+
+
+def _astype(r, x, share):
+    kind = r.choice(list(KINDS))
+    return ("astype", kind), (lambda a: a.astype(kind)) if share < 0.5 else (lambda a: a.astype(np.dtype(kind), copy=False))
+
+
+def _along(r, x, share):
+    axis = None if r.random() < 0.2 else int(r.integers(-x.ndim, x.ndim))
+    name = r.choice(["argmin", "argmax", "cumsum", "cumprod"])
+    f = getattr(np.maximum if share < 0.5 else np.minimum, "accumulate")
+    calls = [lambda a: getattr(np, name)(a, axis=axis), lambda a: getattr(a, name)(axis), lambda a: f(a, axis=axis or 0)]
+    which = r.integers(3)
+    return (name, which, axis), calls[which]
+
+
+def _roll(r, x, share):
+    if share < 0.5:
+        shift, axis = int(r.integers(-99_999, 99_999)), None if share < 0.2 else int(r.integers(-x.ndim, x.ndim))
+    else:
+        shift, axis = tuple(r.integers(-50, 50, x.ndim).tolist()), tuple(r.permutation(x.ndim).tolist())
+    return ("roll", shift, axis), lambda a: np.roll(a, shift, axis)
+
+
+@pytest.mark.parametrize("make", [_masked, _places, _astype, _along, _roll])
+@pytest.mark.parametrize("seed", range(6))
+def test_any_method(seed, make):
+    r = np.random.default_rng(seed)
+    taken = _core.indexed() + _core.methods_taken()
+    for _ in range(20):
+        x = lay(r, _shape(r, 18, 21) if make in (_astype, _along, _roll) else _shape(r, 12, 18), r.choice(list(KINDS) + ["f", "d", "B", "i"] * 2))
+        what, call = make(r, x, r.choice([0, 0.001, 0.03, 0.5, 0.97, 1]))
+        with np.errstate(all=r.choice(["warn", "ignore", "raise"], p=[0.7, 0.2, 0.1])):
+            both(call, [x], (what, x.dtype, x.shape, x.strides))
+    assert _core.indexed() + _core.methods_taken() > taken
+
+
+def test_booleans_of_other_bytes():
+    x = np.tile(np.array([2, 0, 1, 255], "u1"), 300_000).reshape(1000, 1200).view(bool)
+    for call in (lambda: x.sum(), lambda: x.sum(axis=0), lambda: x.astype("i4"), lambda: x.cumsum(axis=1), lambda: x[x], lambda: x.argmin(axis=1)):
+        expected = call()
+        turbonum.install()
+        found = call()
+        turbonum.uninstall()
+        assert expected.tobytes() == found.tobytes()
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_counting(seed):
+    r = np.random.default_rng(seed)
+    for _ in range(12):
+        n = int(2 ** r.uniform(16, 20))
+        kind = r.choice(list("fdfdbBhHiIlL"))
+        x = lay(r, [n], kind, 0)
+        if r.random() < 0.5:
+            x = np.nan_to_num(np.round(x.astype("f8"), 1), posinf=9, neginf=-9).astype(kind)  # many on the edges of bins
+        bins, limits = int(r.choice([1, 2, 10, 50, 256, 5000])), None if r.random() < 0.6 else (-1.5, 2) if r.random() < 0.8 else (0, 3)
+        for call in (
+            lambda a: np.histogram(a, bins, limits)[0],
+            lambda a: np.histogram(a, bins, limits)[1],
+            lambda a: np.bincount(a),
+            lambda a: np.bincount(np.abs(a), minlength=300),
+        ):
+            both(call, [x], (kind, n, bins, limits))
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_lexsort(seed):
+    r = np.random.default_rng(seed)
+    for _ in range(6):
+        n = int(2 ** r.uniform(16, 19))
+        keys = []
+        for _ in range(int(r.integers(2, 5))):
+            kind = r.choice(list("bBhHiIlL"))
+            info = np.iinfo(kind)
+            wide = r.random() < 0.3
+            low, high = (info.min, info.max) if wide else (max(info.min, -9), min(info.max, int(r.choice([1, 5, 99, 100_000]))))
+            keys.append(r.integers(low, high, n, endpoint=True, dtype=kind))
+        if r.random() < 0.2:
+            keys[0] = keys[0].astype("f8")
+        both(np.lexsort, [tuple(keys)], [k.dtype for k in keys])
+        both(lambda k: np.lexsort(k, axis=0), [list(keys)], [k.dtype for k in keys])

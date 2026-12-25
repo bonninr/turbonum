@@ -37,5 +37,8 @@ bool goes_past(const Loop& f, char** args, npy_intp n, const npy_intp* steps, np
 
 void add_whole(pybind11::module_& m);
 void add_reduce(pybind11::module_& m);
+void add_index(pybind11::module_& m);
+void add_methods(pybind11::module_& m);
+void add_counts(pybind11::module_& m);
 
 }  // namespace turbo

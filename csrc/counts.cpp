@@ -1,0 +1,252 @@
+// Counting: histograms with bins of one width, small whole numbers, and the
+// keys of a sort by several columns packed into one number.
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#define NO_IMPORT_ARRAY
+#define PY_ARRAY_UNIQUE_SYMBOL turbonum_array
+#include <numpy/arrayobject.h>
+#include <numpy/ufuncobject.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+#include <vector>
+
+#include "loop.h"
+#include "pool.h"
+
+namespace py = pybind11;
+
+namespace turbo {
+namespace {
+
+PyArrayObject* raw(const py::array& a) { return reinterpret_cast<PyArrayObject*>(a.ptr()); }
+
+// Calls f with a value of the type of `a`; false if there is no kernel for it.
+template <class F>
+bool with_number(const py::array& a, const F& f) {
+  // Without a new reference to the type: threads come here without the lock.
+  const char kind = PyArray_DESCR(raw(a))->kind;
+  const auto size = PyArray_ITEMSIZE(raw(a));
+  if (kind == 'f') return size == 8 ? (f(double{}), true) : size == 4 && (f(float{}), true);
+  const bool sign = kind == 'i';
+  if (kind != 'i' && kind != 'u') return false;
+  switch (size) {
+    case 1: return sign ? f(std::int8_t{}) : f(std::uint8_t{}), true;
+    case 2: return sign ? f(std::int16_t{}) : f(std::uint16_t{}), true;
+    case 4: return sign ? f(std::int32_t{}) : f(std::uint32_t{}), true;
+    case 8: return sign ? f(std::int64_t{}) : f(std::uint64_t{}), true;
+    default: return false;
+  }
+}
+
+npy_intp share(npy_intp n, npy_intp grain) {
+  return threads() < 2 || is_inline() ? 1 : std::clamp<npy_intp>(n / grain, 1, 2 * threads());
+}
+
+py::array counts_array(npy_intp n) {
+  PyObject* made = PyArray_ZEROS(1, &n, NPY_INTP, 0);
+  if (!made) throw py::error_already_set();
+  return py::reinterpret_steal<py::array>(made);
+}
+
+// Tables of the threads, added up.
+template <class Job>
+void count_by_threads(npy_intp n, npy_intp bins, npy_intp grain, npy_intp* total, const Job& job) {
+  const npy_intp pieces = share(n, std::max(grain, 4 * bins));
+  constexpr npy_intp kLine = 8;  // counts of two threads never share a cache line
+  const npy_intp width = (bins + kLine - 1) / kLine * kLine + kLine;
+  std::vector<npy_intp> tables(static_cast<std::size_t>(pieces * width), 0);
+  run(static_cast<int>(pieces), [&](int t) { job(n * t / pieces, n * (t + 1) / pieces, tables.data() + t * width); });
+  for (npy_intp t = 0; t < pieces; ++t)
+    for (npy_intp k = 0; k < bins; ++k) total[k] += tables[static_cast<std::size_t>(t * width + k)];
+}
+
+// numpy.histogram for bins of one width, step by step as numpy does it: the
+// place by arithmetic, then a look at the edges of the bin.
+template <class In, class T>
+void histogram(const In* a, npy_intp n, T first, T extent, const T* edges, npy_intp bins, npy_intp* total) {
+  const T many = static_cast<T>(bins), last = edges[bins];
+  count_by_threads(n, bins, 1 << 14, total, [&](npy_intp lo, npy_intp hi, npy_intp* counts) {
+    constexpr npy_intp kBlock = 512;
+    T v[kBlock], place[kBlock];
+    for (npy_intp at = lo; at < hi; at += kBlock) {
+      const npy_intp some = std::min(kBlock, hi - at);
+      for (npy_intp i = 0; i < some; ++i) {
+        v[i] = static_cast<T>(a[at + i]);
+        place[i] = (v[i] - first) / extent * many;
+      }
+      for (npy_intp i = 0; i < some; ++i) {
+        if (!(v[i] >= first && v[i] <= last)) continue;
+        auto k = static_cast<npy_intp>(place[i]);
+        k -= k == bins;
+        k -= v[i] < edges[k];
+        k += v[i] >= edges[k + 1] && k != bins - 1;
+        ++counts[k];
+      }
+    }
+  });
+}
+
+py::object histogram_array(const py::array& a, double first, double extent, const py::array& edges) {
+  const npy_intp n = a.size(), bins = edges.size() - 1;
+  const bool narrow = a.dtype().kind() == 'f' && a.itemsize() == 4;
+  if (edges.itemsize() != (narrow ? 4 : 8) || edges.dtype().kind() != 'f' || !PyArray_ISCARRAY_RO(raw(a)) || !PyArray_ISCARRAY_RO(raw(edges))) return py::none();
+  py::array out = counts_array(bins);
+  auto* total = static_cast<npy_intp*>(PyArray_DATA(raw(out)));
+  const void *from = PyArray_DATA(raw(a)), *e = PyArray_DATA(raw(edges));
+  bool known = false;
+  {
+    const py::gil_scoped_release free;
+    known = with_number(a, [&](auto zero) {
+      using In = decltype(zero);
+      using T = std::conditional_t<std::is_same_v<In, float>, float, double>;
+      histogram<In, T>(static_cast<const In*>(from), n, static_cast<T>(first), static_cast<T>(extent), static_cast<const T*>(e), bins, total);
+    });
+  }
+  return known ? py::object(out) : py::none();
+}
+
+// How often each of the small numbers 0, 1, 2... comes; None if one is negative or large.
+py::object count_small(const py::array& a, npy_intp least) {
+  const npy_intp n = a.size();
+  if (n == 0 || a.dtype().kind() == 'f' || !PyArray_ISCARRAY_RO(raw(a))) return py::none();
+  const void* from = PyArray_DATA(raw(a));
+  constexpr npy_intp kMost = 1 << 16;
+  std::vector<npy_intp> total(static_cast<std::size_t>(kMost), 0);
+  std::atomic<npy_intp> top{-1};
+  std::atomic<bool> outside{false};
+  bool known = false;
+  {
+    const py::gil_scoped_release free;
+    known = with_number(a, [&](auto zero) {
+      using In = decltype(zero);
+      if constexpr (std::is_integral_v<In>) {
+        const In* v = static_cast<const In*>(from);
+        const npy_intp pieces = share(n, 1 << 15);
+        run(static_cast<int>(pieces), [&](int t) {
+          In low = v[n * t / pieces], high = low;
+          for (npy_intp i = n * t / pieces; i < n * (t + 1) / pieces; ++i) {
+            low = std::min(low, v[i]);
+            high = std::max(high, v[i]);
+          }
+          if (low < 0 || static_cast<std::uint64_t>(high) >= static_cast<std::uint64_t>(kMost)) {
+            outside = true;
+            return;
+          }
+          const auto h = static_cast<npy_intp>(high);
+          for (npy_intp seen = top; seen < h && !top.compare_exchange_weak(seen, h);) {
+          }
+        });
+        if (outside) return;
+        const npy_intp bins = top + 1;
+        // Two tables in turn: the same number twice in a row does not wait for itself.
+        count_by_threads(n, 2 * bins, 1 << 15, total.data(), [&](npy_intp lo, npy_intp hi, npy_intp* counts) {
+          npy_intp i = lo;
+          for (; i + 2 <= hi; i += 2) {
+            ++counts[2 * static_cast<npy_intp>(v[i])];
+            ++counts[2 * static_cast<npy_intp>(v[i + 1]) + 1];
+          }
+          if (i < hi) ++counts[2 * static_cast<npy_intp>(v[i])];
+        });
+      }
+    });
+  }
+  if (!known || outside || 2 * (top + 1) > kMost) return py::none();
+  const npy_intp bins = top + 1;
+  py::array out = counts_array(std::max(bins, least));
+  auto* to = static_cast<npy_intp*>(PyArray_DATA(raw(out)));
+  for (npy_intp k = 0; k < bins; ++k) to[k] = total[static_cast<std::size_t>(2 * k)] + total[static_cast<std::size_t>(2 * k + 1)];
+  return out;
+}
+
+// One number for each row of several columns of whole numbers, in the order
+// of the rows; the last column counts most. None if 64 bits are too few.
+py::object pack(const std::vector<py::array>& columns) {
+  const npy_intp n = columns[0].size();
+  std::vector<std::uint64_t> low(columns.size()), range(columns.size());
+  std::vector<int> shift(columns.size());
+  const auto bits_of = [](std::uint64_t v) {
+    int bits = 0;
+    for (; v; v >>= 1) ++bits;
+    return bits;
+  };
+  int bits = 0;
+  for (std::size_t c = 0; c < columns.size(); ++c) {
+    const py::array& a = columns[c];
+    if (a.size() != n || a.dtype().kind() == 'f' || !PyArray_ISCARRAY_RO(raw(a))) return py::none();
+    const void* from = PyArray_DATA(raw(a));
+    const npy_intp pieces = share(n, 1 << 15);
+    bool known = false;
+    {
+      const py::gil_scoped_release free;
+      known = with_number(a, [&](auto zero) {
+        using In = decltype(zero);
+        const In* v = static_cast<const In*>(from);
+        std::vector<In> lows(static_cast<std::size_t>(pieces)), highs(static_cast<std::size_t>(pieces));
+        run(static_cast<int>(pieces), [&](int t) {
+          In l = v[n * t / pieces], h = l;
+          for (npy_intp i = n * t / pieces; i < n * (t + 1) / pieces; ++i) {
+            l = std::min(l, v[i]);
+            h = std::max(h, v[i]);
+          }
+          lows[static_cast<std::size_t>(t)] = l;
+          highs[static_cast<std::size_t>(t)] = h;
+        });
+        const In l = *std::min_element(lows.begin(), lows.end()), h = *std::max_element(highs.begin(), highs.end());
+        low[c] = static_cast<std::uint64_t>(l);
+        range[c] = static_cast<std::uint64_t>(h) - static_cast<std::uint64_t>(l);
+      });
+    }
+    if (!known) return py::none();
+    shift[c] = bits;
+    bits += bits_of(range[c]);
+    if (bits > 64) return py::none();
+  }
+  const bool narrow = bits <= 32;
+  npy_intp size = n;
+  PyObject* made = PyArray_SimpleNew(1, &size, narrow ? NPY_UINT32 : NPY_UINT64);
+  if (!made) throw py::error_already_set();
+  py::array out = py::reinterpret_steal<py::array>(made);
+  void* to = PyArray_DATA(raw(out));
+  const auto fill = [&](auto kind) {
+    using Out = decltype(kind);
+    auto* o = static_cast<Out*>(to);
+    const npy_intp pieces = share(n, 1 << 14);
+    run(static_cast<int>(pieces), [&](int t) {
+      const npy_intp lo = n * t / pieces, hi = n * (t + 1) / pieces;
+      std::fill(o + lo, o + hi, Out{0});
+      for (std::size_t c = 0; c < columns.size(); ++c)
+        with_number(columns[c], [&](auto zero) {
+          using In = decltype(zero);
+          if constexpr (std::is_integral_v<In>) {
+            const In* v = static_cast<const In*>(PyArray_DATA(raw(columns[c])));
+            const std::uint64_t l = low[c];
+            const int s = shift[c];
+            if (range[c] == 0) return;
+            for (npy_intp i = lo; i < hi; ++i) o[i] |= static_cast<Out>((static_cast<std::uint64_t>(v[i]) - l) << s);
+          }
+        });
+    });
+  };
+  {
+    const py::gil_scoped_release free;
+    narrow ? fill(std::uint32_t{}) : fill(std::uint64_t{});
+  }
+  return out;
+}
+
+}  // namespace
+
+void add_counts(py::module_& m) {
+  m.def("histogram", &histogram_array, py::arg("a"), py::arg("first"), py::arg("extent"), py::arg("edges"));
+  m.def("count_small", &count_small, py::arg("a"), py::arg("least"));
+  m.def("pack", &pack, py::arg("columns"));
+}
+
+}  // namespace turbo

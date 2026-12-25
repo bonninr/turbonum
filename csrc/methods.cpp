@@ -1,0 +1,580 @@
+// Methods of arrays that numpy runs on one core: conversions, the place of an
+// extreme, running sums and extremes, rolled copies.
+//
+// Each stands in the dictionary of its type in place of numpy's method, takes
+// the plain cases, and passes everything else on.
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#define NO_IMPORT_ARRAY
+#define PY_ARRAY_UNIQUE_SYMBOL turbonum_array
+#include <numpy/arrayobject.h>
+#include <numpy/npy_math.h>
+#include <numpy/ufuncobject.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+#include "loop.h"
+#include "pool.h"
+#include "raised.h"
+
+namespace py = pybind11;
+
+namespace turbo {
+namespace {
+
+constexpr npy_intp kLeast = 1 << 14;  // items, for a call to be worth a look
+npy_intp g_taken = 0;
+
+npy_intp share(npy_intp bytes, npy_intp each) {
+  if (threads() < 2 || is_inline()) return 1;
+  return std::clamp<npy_intp>(bytes / each, 1, 3 * threads());
+}
+
+// A method of a type that ours stands in for.
+struct Method {
+  const char* name;
+  PyCFunctionFastWithKeywords ours;
+  PyObject* original = nullptr;
+  PyObject* descriptor = nullptr;
+  PyMethodDef def{};
+  bool taken = false;
+
+  void take(PyTypeObject* type) {
+    if (taken) return;
+    PyObject* now = PyDict_GetItemString(type->tp_dict, name);
+    if (!now) throw std::runtime_error(std::string("turbonum: no method ") + name);
+    if (!descriptor) {
+      def = {name, reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(ours)), METH_FASTCALL | METH_KEYWORDS, nullptr};
+      descriptor = PyDescr_NewMethod(type, &def);
+      if (!descriptor) throw py::error_already_set();
+    }
+    Py_INCREF(now);
+    Py_XDECREF(std::exchange(original, now));
+    put(type, descriptor);
+    taken = true;
+  }
+  void give_back(PyTypeObject* type) {
+    if (!taken) return;
+    put(type, original);
+    taken = false;
+  }
+  void put(PyTypeObject* type, PyObject* value) const {
+    if (PyDict_SetItemString(type->tp_dict, name, value) < 0) throw py::error_already_set();
+    PyType_Modified(type);
+  }
+  PyObject* pass_on(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) const {
+    const Py_ssize_t all = count + (names ? PyTuple_GET_SIZE(names) : 0);
+    PyObject* few[12];
+    std::vector<PyObject*> many;
+    PyObject** to = few;
+    if (all + 1 > 12) {
+      many.resize(static_cast<std::size_t>(all) + 1);
+      to = many.data();
+    }
+    to[0] = self;
+    std::copy(args, args + all, to + 1);
+    return PyObject_Vectorcall(original, to, static_cast<std::size_t>(count) + 1, names);
+  }
+};
+
+// Arguments by name or place into `to`; false if one does not belong.
+template <std::size_t N>
+bool arguments(const std::array<const char*, N>& names, PyObject* const* args, Py_ssize_t count, PyObject* given, std::array<PyObject*, N>& to) {
+  if (count > static_cast<Py_ssize_t>(N)) return false;
+  for (Py_ssize_t i = 0; i < count; ++i) to[static_cast<std::size_t>(i)] = args[i];
+  for (Py_ssize_t i = 0; given && i < PyTuple_GET_SIZE(given); ++i) {
+    std::size_t k = 0;
+    while (k < N && PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(given, i), names[k]) != 0) ++k;
+    if (k == N || static_cast<Py_ssize_t>(k) < count) return false;
+    to[k] = args[count + i];
+  }
+  return true;
+}
+
+bool whole_number(PyObject* o, int ndim, int& axis) {
+  if (!PyLong_CheckExact(o)) return false;
+  const long k = PyLong_AsLong(o);
+  if (k == -1 && PyErr_Occurred()) {
+    PyErr_Clear();
+    return false;
+  }
+  if (k < -ndim || k >= ndim) return false;
+  axis = static_cast<int>(k < 0 ? k + ndim : k);
+  return true;
+}
+
+// ---- astype ----
+
+using Convert = void (*)(const char*, char*, npy_intp);
+
+struct Truth {  // a boolean: every byte but zero is true
+  std::uint8_t byte;
+  template <class T>
+  explicit operator T() const {
+    return static_cast<T>(byte != 0);
+  }
+};
+
+template <class From, class To, bool ToBool>
+void convert(const char* in, char* out, npy_intp n) {
+  const From* __restrict a = reinterpret_cast<const From*>(in);
+  To* __restrict o = reinterpret_cast<To*>(out);
+  for (npy_intp i = 0; i < n; ++i) {
+    if constexpr (std::is_same_v<From, Truth>) o[i] = static_cast<To>(a[i]);
+    else if constexpr (ToBool) o[i] = a[i] != From(0);
+    else o[i] = static_cast<To>(a[i]);
+  }
+}
+
+template <class From>
+Convert convert_to(int type) {
+  switch (type) {
+    case NPY_BOOL: return &convert<From, npy_bool, true>;
+    case NPY_BYTE: return &convert<From, npy_byte, false>;
+    case NPY_UBYTE: return &convert<From, npy_ubyte, false>;
+    case NPY_SHORT: return &convert<From, npy_short, false>;
+    case NPY_USHORT: return &convert<From, npy_ushort, false>;
+    case NPY_INT: return &convert<From, npy_int, false>;
+    case NPY_UINT: return &convert<From, npy_uint, false>;
+    case NPY_LONG: return &convert<From, npy_long, false>;
+    case NPY_ULONG: return &convert<From, npy_ulong, false>;
+    case NPY_LONGLONG: return &convert<From, npy_longlong, false>;
+    case NPY_ULONGLONG: return &convert<From, npy_ulonglong, false>;
+    case NPY_FLOAT: return &convert<From, npy_float, false>;
+    case NPY_DOUBLE: return &convert<From, npy_double, false>;
+    default: return nullptr;
+  }
+}
+
+Convert conversion(int from, int to) {
+  switch (from) {
+    case NPY_BOOL: return convert_to<Truth>(to);
+    case NPY_BYTE: return convert_to<npy_byte>(to);
+    case NPY_UBYTE: return convert_to<npy_ubyte>(to);
+    case NPY_SHORT: return convert_to<npy_short>(to);
+    case NPY_USHORT: return convert_to<npy_ushort>(to);
+    case NPY_INT: return convert_to<npy_int>(to);
+    case NPY_UINT: return convert_to<npy_uint>(to);
+    case NPY_LONG: return convert_to<npy_long>(to);
+    case NPY_ULONG: return convert_to<npy_ulong>(to);
+    case NPY_LONGLONG: return convert_to<npy_longlong>(to);
+    case NPY_ULONGLONG: return convert_to<npy_ulonglong>(to);
+    case NPY_FLOAT: return convert_to<npy_float>(to);
+    case NPY_DOUBLE: return convert_to<npy_double>(to);
+    default: return nullptr;
+  }
+}
+
+// `a` in another type, in its own order; nullptr for what is numpy's to do.
+PyObject* converted(PyArrayObject* a, PyArray_Descr* to) {
+  if (!(PyArray_IS_C_CONTIGUOUS(a) || PyArray_IS_F_CONTIGUOUS(a)) || !PyArray_ISALIGNED(a) || !PyArray_ISNOTSWAPPED(a) || PyDataType_ISBYTESWAPPED(to))
+    return nullptr;
+  const int from_type = PyArray_TYPE(a), to_type = to->type_num;
+  const Convert job = conversion(from_type, to_type);
+  if (!job || !conversion(to_type, from_type)) return nullptr;
+  const npy_intp n = PyArray_SIZE(a), in_size = PyArray_ITEMSIZE(a), out_size = PyDataType_ELSIZE(to);
+  const npy_intp pieces = share(n * (in_size + out_size), 1 << 18);
+  if (pieces < 2) return nullptr;
+  Py_INCREF(to);
+  PyObject* made = PyArray_NewLikeArray(a, NPY_KEEPORDER, to, 0);
+  if (!made) return nullptr;
+  const char* in = PyArray_BYTES(a);
+  char* out = PyArray_BYTES(reinterpret_cast<PyArrayObject*>(made));
+  std::atomic<int> raised{0};
+  Py_BEGIN_ALLOW_THREADS
+  run(static_cast<int>(pieces), [&](int t) {
+    const npy_intp lo = n * t / pieces & ~npy_intp{63}, hi = t + 1 == pieces ? n : n * (t + 1) / pieces & ~npy_intp{63};
+    watched(raised, [&] {
+      if (from_type == to_type) std::memcpy(out + lo * out_size, in + lo * in_size, static_cast<std::size_t>((hi - lo) * in_size));
+      else job(in + lo * in_size, out + lo * out_size, hi - lo);
+    });
+  });
+  Py_END_ALLOW_THREADS
+  // A number that does not fit: what comes out is up to numpy's own loop.
+  if (numpys_flags(raised)) {
+    Py_DECREF(made);
+    return nullptr;
+  }
+  ++g_taken;
+  return made;
+}
+
+PyObject* astype(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names);
+Method g_astype{"astype", &astype};
+
+PyObject* astype(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  auto* a = reinterpret_cast<PyArrayObject*>(self);
+  if (PyArray_CheckExact(self) && PyArray_SIZE(a) >= kLeast) {
+    std::array<PyObject*, 5> all{};
+    static constexpr std::array<const char*, 5> kNames{"dtype", "order", "casting", "subok", "copy"};
+    if (arguments(kNames, args, count, names, all) && all[0] && !all[1] && !all[2] && !all[3] && (!all[4] || PyBool_Check(all[4]))) {
+      PyArray_Descr* to = nullptr;
+      if (PyArray_DescrConverter(all[0], &to) == NPY_SUCCEED && to) {
+        PyObject* made = all[4] == Py_False && to->type_num == PyArray_TYPE(a) ? nullptr : converted(a, to);
+        Py_DECREF(to);
+        if (made || PyErr_Occurred()) return made;
+      } else {
+        PyErr_Clear();
+      }
+    }
+  }
+  return g_astype.pass_on(self, args, count, names);
+}
+
+// ---- argmin, argmax ----
+
+bool is_nan(const char* p, int type) {
+  if (type == NPY_FLOAT) {
+    float v;
+    std::memcpy(&v, p, sizeof v);
+    return v != v;
+  }
+  if (type == NPY_DOUBLE) {
+    double v;
+    std::memcpy(&v, p, sizeof v);
+    return v != v;
+  }
+  return false;
+}
+
+PyObject* place_of(PyArrayObject* a, PyObject* axis, bool most) {
+  const int ndim = PyArray_NDIM(a), type = PyArray_TYPE(a);
+  if (ndim == 0 || !(PyArray_ISINTEGER(a) || type == NPY_BOOL || type == NPY_FLOAT || type == NPY_DOUBLE) || !PyArray_IS_C_CONTIGUOUS(a) ||
+      !PyArray_ISBEHAVED_RO(a))
+    return nullptr;
+  int k = 0;
+  const bool all = !axis || axis == Py_None;
+  if (!all && !whole_number(axis, ndim, k)) return nullptr;
+  auto* const funcs = PyDataType_GetArrFuncs(PyArray_DESCR(a));
+  PyArray_ArgFunc* const find = most ? funcs->argmax : funcs->argmin;
+  if (!find) return nullptr;
+  const npy_intp size = PyArray_ITEMSIZE(a), total = PyArray_SIZE(a);
+  char* in = PyArray_BYTES(a);
+  if (all || ndim == 1) {
+    const npy_intp pieces = share(total * size, 1 << 18);
+    if (pieces < 2) return nullptr;
+    std::vector<npy_intp> at(static_cast<std::size_t>(pieces));
+    npy_intp best = 0;
+    Py_BEGIN_ALLOW_THREADS
+    run(static_cast<int>(pieces), [&](int t) {
+      const npy_intp lo = total * t / pieces, hi = total * (t + 1) / pieces;
+      npy_intp here = 0;
+      find(in + lo * size, hi - lo, &here, a);
+      at[static_cast<std::size_t>(t)] = lo + here;
+    });
+    // The first of the best ones, and the first NaN before all, as in numpy.
+    best = at[0];
+    for (std::size_t t = 1; t < at.size() && !is_nan(in + best * size, type); ++t) {
+      if (is_nan(in + at[t] * size, type)) {
+        best = at[t];
+        break;
+      }
+      std::array<char, 32> two;
+      std::memcpy(two.data(), in + best * size, static_cast<std::size_t>(size));
+      std::memcpy(two.data() + size, in + at[t] * size, static_cast<std::size_t>(size));
+      npy_intp which = 0;
+      find(two.data(), 2, &which, a);
+      if (which == 1) best = at[t];
+    }
+    Py_END_ALLOW_THREADS
+    ++g_taken;
+    PyArray_Descr* d = PyArray_DescrFromType(NPY_INTP);
+    PyObject* found = PyArray_Scalar(&best, d, nullptr);
+    Py_DECREF(d);
+    return found;
+  }
+  const npy_intp n = PyArray_DIM(a, k);
+  if (n == 0) return nullptr;
+  std::array<npy_intp, NPY_MAXDIMS> shape;
+  npy_intp outer = 1, inner = 1;
+  for (int i = 0, j = 0; i < ndim; ++i) {
+    if (i == k) continue;
+    shape[static_cast<std::size_t>(j++)] = PyArray_DIM(a, i);
+    (i < k ? outer : inner) *= PyArray_DIM(a, i);
+  }
+  PyObject* made = PyArray_SimpleNew(ndim - 1, shape.data(), NPY_INTP);
+  if (!made) return nullptr;
+  auto* out = static_cast<npy_intp*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(made)));
+  const npy_intp lines = outer * inner, pieces = std::min(lines, share(total * std::max<npy_intp>(size, 4), 1 << 17));
+  Py_BEGIN_ALLOW_THREADS
+  run(static_cast<int>(pieces), [&](int t) {
+    const npy_intp lo = lines * t / pieces, hi = lines * (t + 1) / pieces;
+    if (inner == 1) {
+      for (npy_intp j = lo; j < hi; ++j) find(in + j * n * size, n, out + j, a);
+      return;
+    }
+    constexpr npy_intp kColumns = 16;
+    std::vector<char> lined(static_cast<std::size_t>(n * size * kColumns));
+    for (npy_intp j = lo; j < hi;) {
+      const npy_intp o = j / inner, c = j % inner, some = std::min({kColumns, hi - j, inner - c});
+      const char* from = in + (o * n * inner + c) * size;
+      const auto turn = [&](auto kind) {
+        using T = decltype(kind);
+        for (npy_intp i = 0; i < n; ++i)
+          for (npy_intp s = 0; s < some; ++s)
+            std::memcpy(lined.data() + (s * n + i) * static_cast<npy_intp>(sizeof(T)), from + (i * inner + s) * static_cast<npy_intp>(sizeof(T)), sizeof(T));
+      };
+      size == 1 ? turn(std::uint8_t{}) : size == 2 ? turn(std::uint16_t{}) : size == 4 ? turn(std::uint32_t{}) : turn(std::uint64_t{});
+      for (npy_intp s = 0; s < some; ++s) find(lined.data() + s * n * size, n, out + j + s, a);
+      j += some;
+    }
+  });
+  Py_END_ALLOW_THREADS
+  ++g_taken;
+  return made;
+}
+
+PyObject* argmin(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names);
+PyObject* argmax(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names);
+Method g_argmin{"argmin", &argmin}, g_argmax{"argmax", &argmax};
+
+PyObject* find_place(const Method& method, bool most, PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  auto* a = reinterpret_cast<PyArrayObject*>(self);
+  if (PyArray_CheckExact(self) && PyArray_SIZE(a) >= kLeast) {
+    std::array<PyObject*, 2> all{};
+    static constexpr std::array<const char*, 2> kNames{"axis", "out"};
+    if (arguments(kNames, args, count, names, all) && (!all[1] || all[1] == Py_None)) {
+      PyObject* found = place_of(a, all[0], most);
+      if (found || PyErr_Occurred()) return found;
+    }
+  }
+  return method.pass_on(self, args, count, names);
+}
+
+PyObject* argmin(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  return find_place(g_argmin, false, self, args, count, names);
+}
+PyObject* argmax(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  return find_place(g_argmax, true, self, args, count, names);
+}
+
+// ---- accumulate ----
+
+std::array<const PyObject*, 4> g_running{};  // add, multiply, maximum, minimum
+
+template <class In>
+void running_sum(const char* before, const char* in, char* out, npy_intp n, npy_intp step) {
+  // out[i] = before[i] + in[i], `step` items on from each other; `before` may lie in `out`.
+  for (npy_intp i = 0; i < n; ++i) {
+    std::uint64_t v;
+    std::memcpy(&v, before + i * step * 8, 8);
+    v += static_cast<std::uint64_t>(reinterpret_cast<const In*>(in)[i * step]);
+    std::memcpy(out + i * step * 8, &v, 8);
+  }
+}
+template <class In>
+void widen(const char* in, char* out, npy_intp n) {
+  for (npy_intp i = 0; i < n; ++i) {
+    const auto v = static_cast<std::uint64_t>(reinterpret_cast<const In*>(in)[i]);
+    std::memcpy(out + i * 8, &v, 8);
+  }
+}
+
+PyObject* accumulated(PyObject* self, PyArrayObject* a, PyObject* axis) {
+  const int ndim = PyArray_NDIM(a), type = PyArray_TYPE(a);
+  const bool number = PyArray_ISINTEGER(a) || type == NPY_BOOL;
+  if (ndim < 2 || !(number || type == NPY_FLOAT || type == NPY_DOUBLE) || !PyArray_IS_C_CONTIGUOUS(a) || !PyArray_ISBEHAVED_RO(a)) return nullptr;
+  const auto which = std::find(g_running.begin(), g_running.end(), self) - g_running.begin();
+  if (which == 4) return nullptr;
+  int k = 0;
+  if (axis && !whole_number(axis, ndim, k)) return nullptr;
+  const npy_intp n = PyArray_DIM(a, k), total = PyArray_SIZE(a), in_size = PyArray_ITEMSIZE(a);
+  const npy_intp pieces_wanted = share(total * std::max<npy_intp>(in_size, 8), 1 << 18);
+  if (pieces_wanted < 2 || n < 2) return nullptr;
+  npy_intp outer = 1, inner = 1;
+  for (int i = 0; i < ndim; ++i)
+    if (i != k) (i < k ? outer : inner) *= PyArray_DIM(a, i);
+
+  int result = type;
+  const Loop* loop = nullptr;
+  void* data = nullptr;
+  void (*add)(const char*, const char*, char*, npy_intp, npy_intp) = nullptr;
+  void (*start)(const char*, char*, npy_intp) = nullptr;
+  if (number && which == 0) {
+    result = in_size == 8 ? type : PyTypeNum_ISUNSIGNED(type) && type != NPY_BOOL ? NPY_UINTP : NPY_INTP;
+    if (sizeof(npy_intp) != 8) return nullptr;
+    const auto use = [&](auto kind) {
+      add = &running_sum<decltype(kind)>;
+      start = &widen<decltype(kind)>;
+    };
+    const bool sign = !PyTypeNum_ISUNSIGNED(type);
+    if (type == NPY_BOOL) use(Truth{});
+    else if (in_size == 1 && !sign) use(std::uint8_t{});
+    else if (in_size == 1) use(std::int8_t{});
+    else if (in_size == 2) sign ? use(std::int16_t{}) : use(std::uint16_t{});
+    else if (in_size == 4) sign ? use(std::int32_t{}) : use(std::uint32_t{});
+    else use(std::uint64_t{});
+  } else {
+    if (number && (which == 1 || type == NPY_BOOL)) return nullptr;
+    const auto* u = reinterpret_cast<const PyUFuncObject*>(self);
+    for (int j = 0; j < u->ntypes && !loop; ++j) {
+      const char* t = u->types + j * u->nargs;
+      if (t[0] != type || t[1] != type || t[2] != type) continue;
+      loop = loop_of(u, j);
+      data = u->data ? const_cast<void*>(u->data[j]) : nullptr;
+      break;
+    }
+    if (!loop) return nullptr;
+  }
+  PyObject* made = PyArray_SimpleNew(ndim, PyArray_DIMS(a), result);
+  if (!made) return nullptr;
+  char *in = PyArray_BYTES(a), *out = PyArray_BYTES(reinterpret_cast<PyArrayObject*>(made));
+  const npy_intp out_size = PyArray_ITEMSIZE(reinterpret_cast<PyArrayObject*>(made));
+  const npy_intp lines = outer * inner, pieces = std::min(lines, pieces_wanted);
+  std::atomic<int> raised{0};
+  Py_BEGIN_ALLOW_THREADS
+  run(static_cast<int>(pieces), [&](int t) {
+    const npy_intp lo = lines * t / pieces, hi = lines * (t + 1) / pieces;
+    watched(raised, [&] {
+      for (npy_intp j = lo; j < hi;) {
+        // Lines side by side, as many as stay in the cache, a step of all at a time.
+        const npy_intp o = j / inner, c = j % inner, some = inner == 1 ? 1 : std::min({npy_intp{1024}, hi - j, inner - c});
+        char *from = in + (o * n * inner + c) * in_size, *to = out + (o * n * inner + c) * out_size;
+        if (loop) std::memcpy(to, from, static_cast<std::size_t>(some * out_size));
+        else start(from, to, some);
+        if (inner == 1) {
+          if (loop) {
+            char* args[3] = {to, from + in_size, to + out_size};
+            const npy_intp steps[3] = {out_size, in_size, out_size}, rest = n - 1;
+            loop->original(args, &rest, steps, data);
+          } else {
+            add(to, from + in_size, to + out_size, n - 1, 1);
+          }
+        } else {
+          for (npy_intp i = 1; i < n; ++i) {
+            char *before = to + (i - 1) * inner * out_size, *row = from + i * inner * in_size;
+            if (loop) {
+              char* args[3] = {before, row, to + i * inner * out_size};
+              const npy_intp steps[3] = {out_size, in_size, out_size};
+              loop->original(args, &some, steps, data);
+            } else {
+              add(before, row, to + i * inner * out_size, some, 1);
+            }
+          }
+        }
+        j += some;
+      }
+    });
+  });
+  Py_END_ALLOW_THREADS
+  if (const int flags = numpys_flags(raised); flags && loop && PyUFunc_GiveFloatingpointErrors("accumulate", flags) < 0) {
+    Py_DECREF(made);
+    return nullptr;
+  }
+  ++g_taken;
+  return made;
+}
+
+PyObject* accumulate(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names);
+Method g_accumulate{"accumulate", &accumulate};
+
+PyObject* accumulate(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  std::array<PyObject*, 4> all{};
+  static constexpr std::array<const char*, 4> kNames{"array", "axis", "dtype", "out"};
+  if (count > 0 && PyArray_CheckExact(args[0]) && PyArray_SIZE(reinterpret_cast<PyArrayObject*>(args[0])) >= kLeast &&
+      arguments(kNames, args, count, names, all) && (!all[2] || all[2] == Py_None) && (!all[3] || all[3] == Py_None)) {
+    PyObject* found = accumulated(self, reinterpret_cast<PyArrayObject*>(args[0]), all[1]);
+    if (found || PyErr_Occurred()) return found;
+  }
+  return g_accumulate.pass_on(self, args, count, names);
+}
+
+// ---- roll ----
+
+// A copy of `a` moved along `axes` by `shifts`; None for what is numpy's to do.
+py::object rolled(const py::object& array, const std::vector<npy_intp>& shifts, const std::vector<int>& axes) {
+  auto* a = reinterpret_cast<PyArrayObject*>(array.ptr());
+  if (!PyArray_CheckExact(array.ptr()) || !PyArray_IS_C_CONTIGUOUS(a) || PyDataType_REFCHK(PyArray_DESCR(a)) || shifts.size() != axes.size() ||
+      PyArray_SIZE(a) == 0 || PyArray_NDIM(a) == 0)
+    return py::none();
+  const int ndim = PyArray_NDIM(a);
+  std::vector<npy_intp> by(static_cast<std::size_t>(ndim), 0);
+  int last = 0;
+  for (std::size_t i = 0; i < axes.size(); ++i) {
+    if (axes[i] < 0 || axes[i] >= ndim) return py::none();
+    const npy_intp n = PyArray_DIM(a, axes[i]);
+    npy_intp& s = by[static_cast<std::size_t>(axes[i])];
+    s = ((s + shifts[i] % n) % n + n) % n;
+    last = std::max(last, axes[i]);
+  }
+  PyArray_Descr* d = PyArray_DESCR(a);
+  Py_INCREF(d);
+  PyObject* made = PyArray_NewFromDescr(&PyArray_Type, d, ndim, PyArray_DIMS(a), nullptr, nullptr, 0, nullptr);
+  if (!made) throw py::error_already_set();
+  const char* in = PyArray_BYTES(a);
+  char* out = PyArray_BYTES(reinterpret_cast<PyArrayObject*>(made));
+  npy_intp rows = 1, item = PyArray_ITEMSIZE(a);
+  for (int i = 0; i < last; ++i) rows *= PyArray_DIM(a, i);
+  for (int i = last + 1; i < ndim; ++i) item *= PyArray_DIM(a, i);
+  const npy_intp line = PyArray_DIM(a, last) * item, head = by[static_cast<std::size_t>(last)] * item, bytes = rows * line;
+  Py_BEGIN_ALLOW_THREADS
+  const npy_intp pieces = share(bytes, 1 << 18);
+  run(static_cast<int>(pieces), [&](int t) {
+    npy_intp at = bytes * t / pieces & ~npy_intp{63};
+    const npy_intp end = t + 1 == pieces ? bytes : bytes * (t + 1) / pieces & ~npy_intp{63};
+    while (at < end) {
+      // The row that this one comes from.
+      const npy_intp row = at / line;
+      npy_intp rest = row, from = 0, step = 1;
+      for (int i = last - 1; i >= 0; --i) {
+        const npy_intp n = PyArray_DIM(a, i), own = rest % n, s = by[static_cast<std::size_t>(i)];
+        from += (own >= s ? own - s : own - s + n) * step;
+        rest /= n;
+        step *= n;
+      }
+      npy_intp here = at - row * line;
+      const npy_intp stop = std::min(line, end - row * line);
+      while (here < stop) {
+        const npy_intp until = here < head ? std::min(head, stop) : stop;
+        std::memcpy(out + row * line + here, in + from * line + (here < head ? here + line - head : here - head), static_cast<std::size_t>(until - here));
+        here = until;
+      }
+      at = row * line + stop;
+    }
+  });
+  Py_END_ALLOW_THREADS
+  ++g_taken;
+  return py::reinterpret_steal<py::object>(made);
+}
+
+int import_ufuncs() {
+  import_umath1(-1);
+  return 0;
+}
+
+}  // namespace
+
+void add_methods(py::module_& m) {
+  if (import_ufuncs() != 0) throw py::error_already_set();
+  m.def("take_methods", [] {
+    if (!g_running[0]) {
+      const py::object umath = py::module_::import("numpy._core.umath");
+      const std::array<const char*, 4> names{"add", "multiply", "maximum", "minimum"};
+      for (std::size_t i = 0; i < 4; ++i) g_running[i] = py::object(umath.attr(names[i])).release().ptr();
+    }
+    g_astype.take(&PyArray_Type);
+    g_argmin.take(&PyArray_Type);
+    g_argmax.take(&PyArray_Type);
+    g_accumulate.take(&PyUFunc_Type);
+  });
+  m.def("give_back_methods", [] {
+    g_astype.give_back(&PyArray_Type);
+    g_argmin.give_back(&PyArray_Type);
+    g_argmax.give_back(&PyArray_Type);
+    g_accumulate.give_back(&PyUFunc_Type);
+  });
+  m.def("roll", &rolled, py::arg("a"), py::arg("shifts"), py::arg("axes"));
+  m.def("methods_taken", [] { return g_taken; });
+}
+
+}  // namespace turbo

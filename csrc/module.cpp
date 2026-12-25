@@ -408,5 +408,8 @@ PYBIND11_MODULE(_core, m) {
   turbo::add_memory(m);
   turbo::add_whole(m);
   turbo::add_reduce(m);
+  turbo::add_index(m);
+  turbo::add_methods(m);
+  turbo::add_counts(m);
   m.attr("api") = py::capsule(&kApi, turbo::Api::kName);
 }

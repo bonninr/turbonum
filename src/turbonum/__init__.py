@@ -87,6 +87,9 @@ FUNCTIONS = {
     "cumsum": kernels.cumsum,
     "interp": kernels.interp,
     "searchsorted": kernels.searchsorted,
+    "roll": kernels.roll,
+    "histogram": kernels.histogram,
+    "lexsort": kernels.lexsort,
 }
 
 
@@ -108,6 +111,10 @@ def install(keep: int = memory.KEEP) -> None:
     for name, ufunc in _REDUCTIONS.items():
         _undo.append(functools.partial(setattr, _methods, name, getattr(_methods, name)))
         setattr(_methods, name, ufunc.reduce)
+    _core.take_indexing()
+    _undo.append(_core.give_back_indexing)
+    _core.take_methods()
+    _undo.append(_core.give_back_methods)
     for name, fast in FUNCTIONS.items():
         _patch(np, name, fast)
 
