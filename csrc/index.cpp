@@ -17,6 +17,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "chain.h"
 #include "copies.h"
 #include "loop.h"
 #include "pool.h"
@@ -32,6 +33,7 @@ objobjargproc g_set = nullptr;
 npy_intp g_found = 0;
 
 constexpr int kWarnOnWrite = static_cast<int>(1u << 31);    // numpy's own flag for a result of diagonal() and the like
+constexpr npy_intp kLeastFill = 1 << 13;  // bytes to write, with one number, that may be worth threads
 constexpr npy_intp kLeast = 2048;       // items to look at, for a call to be worth a look
 constexpr npy_intp kGrain = 1 << 14;    // items to look at that are worth a thread
 constexpr npy_intp kBytes = 1 << 18;    // bytes to copy that are
@@ -416,8 +418,40 @@ bool is_basic(PyObject* key) {
   return PySlice_Check(key) || PyLong_CheckExact(key) || key == Py_Ellipsis || key == Py_None;
 }
 
-// a[1:, ::2] = b for a large b: 1 done, 0 numpy's to do.
-int set_part(PyObject* self, PyObject* key, PyArrayObject* value) {
+// One number written to every place of a part.
+int fill_part(PyObject* part, PyObject* number) {
+  auto* p = reinterpret_cast<PyArrayObject*>(part);
+  const int type = PyArray_TYPE(p);
+  if (PyArray_NBYTES(p) < kLeastFill || PyArray_NDIM(p) == 0 || !(type == NPY_BOOL || PyTypeNum_ISNUMBER(type))) return 0;
+  if (PyFloat_Check(number) ? !PyTypeNum_ISFLOAT(type) && !PyTypeNum_ISCOMPLEX(type) : !PyBool_Check(number) && type == NPY_BOOL) return 0;
+  alignas(16) char item[32] = {};
+  if (PyArray_ITEMSIZE(p) > 16) return 0;
+  if (PyArray_Pack(PyArray_DESCR(p), item, number) < 0) {
+    PyErr_Clear();  // numpy says it again
+    return 0;
+  }
+  return fill_all(p, item);
+}
+
+// a[1:, ::2] = b for a large b, or with `number` instead of an array: 1 done,
+// 0 numpy's to do.
+// The array as if it had the shape of `part`; nullptr without an error if it does not go into it.
+PyArrayObject* spread(PyArrayObject* value, PyArrayObject* part) {
+  const int ndim = PyArray_NDIM(part), behind = ndim - PyArray_NDIM(value);
+  if (behind < 0) return nullptr;
+  npy_intp steps[NPY_MAXDIMS];
+  for (int k = 0; k < ndim; ++k) {
+    const npy_intp n = k < behind ? 1 : PyArray_DIM(value, k - behind);
+    if (n != 1 && n != PyArray_DIM(part, k)) return nullptr;
+    steps[k] = n == 1 ? 0 : PyArray_STRIDE(value, k - behind);
+  }
+  PyArray_Descr* d = PyArray_DESCR(value);
+  Py_INCREF(d);
+  return reinterpret_cast<PyArrayObject*>(
+      PyArray_NewFromDescr(&PyArray_Type, d, ndim, PyArray_DIMS(part), steps, PyArray_BYTES(value), PyArray_FLAGS(value) & NPY_ARRAY_ALIGNED, nullptr));
+}
+
+int set_part(PyObject* self, PyObject* key, PyArrayObject* value, PyObject* number = nullptr) {
   auto* a = reinterpret_cast<PyArrayObject*>(self);
   if (!simple(a) || !PyArray_ISBEHAVED(a) || (PyArray_FLAGS(a) & kWarnOnWrite)) return 0;
   if (PyTuple_CheckExact(key)) {
@@ -427,25 +461,59 @@ int set_part(PyObject* self, PyObject* key, PyArrayObject* value) {
     return 0;
   }
   // Written over itself, as after a[1:] += b: nothing to do there.
-  const char *lo = PyArray_BYTES(a), *at = PyArray_BYTES(value);
-  if (PyArray_IS_C_CONTIGUOUS(a) && at >= lo && at < lo + PyArray_NBYTES(a)) return 0;
+  const char *lo = PyArray_BYTES(a), *at = value ? PyArray_BYTES(value) : nullptr;
+  if (value && PyArray_IS_C_CONTIGUOUS(a) && at >= lo && at < lo + PyArray_NBYTES(a)) return 0;
   PyObject* part = g_get(self, key);
   if (!part) {
     PyErr_Clear();  // numpy says it again
     return 0;
   }
-  const int done = PyArray_CheckExact(part) && copy_all(reinterpret_cast<PyArrayObject*>(part), value);
+  if (value && PyArray_CheckExact(part) && PyArray_SIZE(value) < PyArray_SIZE(reinterpret_cast<PyArrayObject*>(part)) && PyArray_SIZE(value) > 0) {
+    PyArrayObject* wide = PyArray_TYPE(value) == PyArray_TYPE(a) ? spread(value, reinterpret_cast<PyArrayObject*>(part)) : nullptr;
+    const int done = wide && copy_all(reinterpret_cast<PyArrayObject*>(part), wide);
+    if (!wide) PyErr_Clear();
+    Py_XDECREF(wide);
+    Py_DECREF(part);
+    return done;
+  }
+  const int done = PyArray_CheckExact(part) && (value ? copy_all(reinterpret_cast<PyArrayObject*>(part), value) : fill_part(part, number));
   Py_DECREF(part);
   return done;
 }
 
+// a[...] = value for a value that is still to be computed: 1 if that went
+// straight to its places, 0 if the value now is an array as others, -1 for an error.
+int set_waiting(PyObject* self, PyObject* key, PyObject* value) {
+  bool basic = PyArray_CheckExact(self);
+  if (PyTuple_CheckExact(key))
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(key); ++i) basic = basic && is_basic(PyTuple_GET_ITEM(key, i));
+  else
+    basic = basic && is_basic(key);
+  auto* a = reinterpret_cast<PyArrayObject*>(self);
+  if (basic && PyArray_ISBEHAVED(a) && !(PyArray_FLAGS(a) & kWarnOnWrite)) {
+    PyObject* part = g_get(self, key);
+    if (!part) PyErr_Clear();  // numpy says it again
+    const int done = part && PyArray_CheckExact(part) ? settle_into(value, reinterpret_cast<PyArrayObject*>(part)) : 0;
+    Py_XDECREF(part);
+    if (done) return done;
+  }
+  return settle(value) ? 0 : -1;
+}
+
 int set(PyObject* self, PyObject* key, PyObject* value) {
-  if (value && PyArray_CheckExact(value) && PyArray_CheckExact(self) && PyArray_NBYTES(reinterpret_cast<PyArrayObject*>(value)) >= kLeastCopy &&
+  if (value && is_waiting(value))
+    if (const int done = set_waiting(self, key, value)) return done > 0 ? 0 : -1;
+  if (value && PyArray_CheckExact(value) && PyArray_CheckExact(self) && (PyArray_NBYTES(reinterpret_cast<PyArrayObject*>(value)) >= kLeastCopy || PyArray_NBYTES(reinterpret_cast<PyArrayObject*>(self)) >= 16 * kLeastCopy) &&
       set_part(self, key, reinterpret_cast<PyArrayObject*>(value))) {
     ++g_found;
     return 0;
   }
   if (value) {
+    if ((PyBool_Check(value) || PyFloat_CheckExact(value) || PyLong_CheckExact(value)) && PyArray_CheckExact(self) &&
+        PyArray_NBYTES(reinterpret_cast<PyArrayObject*>(self)) >= 4 * kLeastFill && set_part(self, key, nullptr, value)) {
+      ++g_found;
+      return 0;
+    }
     if (PyTuple_CheckExact(key) && PyArray_CheckExact(self) && PyTuple_GET_SIZE(key) > 1 && PyArray_CheckExact(PyTuple_GET_ITEM(key, 0)) &&
         set_pairs(reinterpret_cast<PyArrayObject*>(self), key, value)) {
       ++g_found;

@@ -808,33 +808,45 @@ bool vary(const T* v, npy_intp outer, npy_intp n, npy_intp inner, npy_intp freed
   return !(raised & kFlags) && !any_odd(reinterpret_cast<const char*>(out), outer * inner, sizeof(T) == 4 ? NPY_FLOAT : NPY_DOUBLE, false);
 }
 
-PyObject* variance_of(PyArrayObject* a, PyObject* axis, bool keepdims, npy_intp ddof, bool root, bool squares = false) {
-  const int ndim = PyArray_NDIM(a), type = PyArray_TYPE(a);
-  if (ndim == 0 || ndim > Axes::kMost || PyArray_SIZE(a) == 0 || !PyArray_IS_C_CONTIGUOUS(a) || !PyArray_ISBEHAVED_RO(a) || (type != NPY_FLOAT && type != NPY_DOUBLE))
-    return nullptr;
-  npy_intp outer = 1, n = PyArray_SIZE(a), inner = 1;
+// The array as lines of `n` items, `inner` items apart, and the shape without them.
+struct Stripes {
+  npy_intp outer = 1, n = 0, inner = 1;
   std::array<npy_intp, Axes::kMost> shape;
   int kept = 0;
-  int k = -1;
-  if (axis != Py_None) {
-    if (!PyLong_CheckExact(axis)) return nullptr;
-    const long at = PyLong_AsLong(axis);
-    if (at == -1 && PyErr_Occurred()) PyErr_Clear();
-    if (at < -ndim || at >= ndim) return nullptr;
-    k = static_cast<int>(at < 0 ? at + ndim : at);
-    n = PyArray_DIM(a, k);
-  }
-  for (int i = 0; i < ndim; ++i) {
-    if (k < 0 || i == k) {
-      if (keepdims) shape[static_cast<std::size_t>(kept++)] = 1;
-      continue;
+  bool fit = false;
+
+  Stripes(PyArrayObject* a, PyObject* axis, bool keepdims) {
+    const int ndim = PyArray_NDIM(a), type = PyArray_TYPE(a);
+    if (ndim == 0 || ndim > Axes::kMost || PyArray_SIZE(a) == 0 || !PyArray_IS_C_CONTIGUOUS(a) || !PyArray_ISBEHAVED_RO(a) || (type != NPY_FLOAT && type != NPY_DOUBLE)) return;
+    n = PyArray_SIZE(a);
+    int k = -1;
+    if (axis != Py_None) {
+      if (!PyLong_CheckExact(axis)) return;
+      const long at = PyLong_AsLong(axis);
+      if (at == -1 && PyErr_Occurred()) PyErr_Clear();
+      if (at < -ndim || at >= ndim) return;
+      k = static_cast<int>(at < 0 ? at + ndim : at);
+      n = PyArray_DIM(a, k);
     }
-    (i < k ? outer : inner) *= PyArray_DIM(a, i);
-    shape[static_cast<std::size_t>(kept++)] = PyArray_DIM(a, i);
+    for (int i = 0; i < ndim; ++i) {
+      if (k < 0 || i == k) {
+        if (keepdims) shape[static_cast<std::size_t>(kept++)] = 1;
+        continue;
+      }
+      (i < k ? outer : inner) *= PyArray_DIM(a, i);
+      shape[static_cast<std::size_t>(kept++)] = PyArray_DIM(a, i);
+    }
+    fit = true;
   }
-  if (n - ddof <= 0) return nullptr;
+};
+
+PyObject* variance_of(PyArrayObject* a, PyObject* axis, bool keepdims, npy_intp ddof, bool root, bool squares = false) {
+  const Stripes l(a, axis, keepdims);
+  if (!l.fit || l.n - ddof <= 0) return nullptr;
+  const npy_intp outer = l.outer, n = l.n, inner = l.inner;
+  const int type = PyArray_TYPE(a);
   const npy_intp freedom = squares ? 0 : n - ddof;
-  PyObject* made = PyArray_SimpleNew(kept, shape.data(), type);
+  PyObject* made = PyArray_SimpleNew(l.kept, l.shape.data(), type);
   if (!made) return nullptr;
   auto* r = reinterpret_cast<PyArrayObject*>(made);
   PyThreadState* const thread = PyArray_SIZE(a) <= kSmall ? nullptr : PyEval_SaveThread();
@@ -846,7 +858,125 @@ PyObject* variance_of(PyArrayObject* a, PyObject* axis, bool keepdims, npy_intp 
   return nullptr;
 }
 
-enum Which { kSum, kMean, kMax, kMin, kAny, kAll, kStd, kVar, kWhichCount };
+// ---- numpy.nansum, nanmean, nanvar and nanstd: with a zero for each NaN, and
+// divided by the count of the others.
+enum class Gaps { sum, mean, var, std };
+
+template <class T>
+bool without_gaps(const T* v, npy_intp outer, npy_intp n, npy_intp inner, Gaps what, npy_intp ddof, T* out) {
+  std::atomic<int> raised{0};
+  std::atomic<bool> empty{false};
+  const bool alone = threads() < 2 || is_inline();
+  const auto finish = [&](T sum, npy_intp count) {
+    if (what == Gaps::sum) return sum;
+    const npy_intp by = what == Gaps::mean ? count : count - ddof;
+    if (by <= 0) return empty = true, T(0);  // numpy warns
+    const T found = divided(sum, by);
+    return what == Gaps::std ? std::sqrt(found) : found;
+  };
+  const bool centred = what == Gaps::var || what == Gaps::std;
+  // The items lo <= i < hi of a line, as they are summed up.
+  const auto plain = [](const T* line) {
+    return [=](npy_intp from, npy_intp some, T* to) {
+      for (npy_intp i = 0; i < some; ++i) to[i] = line[from + i] == line[from + i] ? line[from + i] : T(0);
+    };
+  };
+  const auto squares = [](const T* line, T mean) {
+    return [=](npy_intp from, npy_intp some, T* to) {
+      for (npy_intp i = 0; i < some; ++i) {
+        const T x = line[from + i], d = x - mean;
+        to[i] = x == x ? d * d : T(0);
+      }
+    };
+  };
+  const auto count_of = [](const T* line, npy_intp many) {
+    npy_intp count = 0;
+    for (npy_intp i = 0; i < many; ++i) count += line[i] == line[i];
+    return count;
+  };
+  if (inner == 1 && outer < 4 && n >= 2 * kGrain && !alone) {
+    for (npy_intp j = 0; j < outer; ++j) {
+      const T* line = v + j * n;
+      std::atomic<npy_intp> count{0};
+      T sum = T(0) + long_made<T>(n, raised, [&](npy_intp at, npy_intp many) {
+        count += count_of(line + at, many);
+        return sum_made<T>(at, many, plain(line));
+      });
+      if (centred) {
+        if (count == 0) return false;
+        const T mean = divided(sum, count);
+        sum = T(0) + long_made<T>(n, raised, [&](npy_intp at, npy_intp many) { return sum_made<T>(at, many, squares(line, mean)); });
+      }
+      watched(raised, [&] { out[j] = finish(sum, count); });
+    }
+  } else if (inner == 1) {
+    const npy_intp pieces = alone ? 1 : std::clamp<npy_intp>(outer * n / (kGrain / 2), 1, std::min<npy_intp>(outer, 3 * threads()));
+    run(static_cast<int>(pieces), [&](int t) {
+      watched(raised, [&] {
+        for (npy_intp j = outer * t / pieces; j < outer * (t + 1) / pieces; ++j) {
+          const T* line = v + j * n;
+          const npy_intp count = count_of(line, n);
+          T sum = T(0) + sum_made<T>(0, n, plain(line));
+          if (centred && count) sum = T(0) + sum_made<T>(0, n, squares(line, divided(sum, count)));
+          out[j] = finish(sum, count);
+        }
+      });
+    });
+  } else {
+    constexpr npy_intp kColumns = 256;
+    const npy_intp blocks = (inner + kColumns - 1) / kColumns, tasks = outer * blocks;
+    const npy_intp pieces = alone ? 1 : std::clamp<npy_intp>(outer * n * inner / (kGrain / 2), 1, std::min<npy_intp>(tasks, 3 * threads()));
+    run(static_cast<int>(pieces), [&](int t) {
+      watched(raised, [&] {
+        for (npy_intp k = tasks * t / pieces; k < tasks * (t + 1) / pieces; ++k) {
+          const npy_intp from = k % blocks * kColumns, some = std::min(kColumns, inner - from);
+          const T* first = v + k / blocks * n * inner + from;
+          T* to = out + k / blocks * inner + from;
+          T sum[kColumns] = {}, mean[kColumns], made[kColumns];
+          npy_intp count[kColumns] = {};
+          for (npy_intp i = 0; i < n; ++i) {
+            const T* line = first + i * inner;
+            plain(line)(0, some, made);
+            for (npy_intp c = 0; c < some; ++c) sum[c] += made[c];
+            for (npy_intp c = 0; c < some; ++c) count[c] += line[c] == line[c];
+          }
+          if (centred) {
+            for (npy_intp c = 0; c < some; ++c) mean[c] = count[c] ? divided(sum[c], count[c]) : T(0);
+            std::fill_n(sum, some, T(0));
+            for (npy_intp i = 0; i < n; ++i) {
+              const T* line = first + i * inner;
+              for (npy_intp c = 0; c < some; ++c) {
+                const T x = line[c], d = x - mean[c];
+                sum[c] += x == x ? d * d : T(0);
+              }
+            }
+          }
+          for (npy_intp c = 0; c < some; ++c) to[c] = finish(sum[c], count[c]);
+        }
+      });
+    });
+  }
+  return !empty && !(raised & kFlags) && !any_odd(reinterpret_cast<const char*>(out), outer * inner, sizeof(T) == 4 ? NPY_FLOAT : NPY_DOUBLE, false);
+}
+
+PyObject* gaps_of(PyArrayObject* a, PyObject* axis, bool keepdims, Gaps what, npy_intp ddof) {
+  const Stripes l(a, axis, keepdims);
+  if (!l.fit) return nullptr;
+  PyObject* made = PyArray_SimpleNew(l.kept, l.shape.data(), PyArray_TYPE(a));
+  if (!made) return nullptr;
+  auto* r = reinterpret_cast<PyArrayObject*>(made);
+  bool fine;
+  Py_BEGIN_ALLOW_THREADS
+  fine = PyArray_TYPE(a) == NPY_FLOAT ? without_gaps(static_cast<const float*>(PyArray_DATA(a)), l.outer, l.n, l.inner, what, ddof, static_cast<float*>(PyArray_DATA(r)))
+                                      : without_gaps(static_cast<const double*>(PyArray_DATA(a)), l.outer, l.n, l.inner, what, ddof, static_cast<double*>(PyArray_DATA(r)));
+  Py_END_ALLOW_THREADS
+  if (fine) return PyArray_Return(r);
+  Py_DECREF(made);
+  return nullptr;
+}
+
+// The nan... functions have no method, so they come after the count of those.
+enum Which { kSum, kMean, kMax, kMin, kAny, kAll, kStd, kVar, kWhichCount, kNanSum, kNanMean, kNanStd, kNanVar };
 
 // The call `args` of a method, or of a function with the array first.
 PyObject* quick(Which which, PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
@@ -861,7 +991,7 @@ PyObject* quick(Which which, PyObject* self, PyObject* const* args, Py_ssize_t c
       axis = value;
     } else if (PyUnicode_CompareWithASCIIString(name, "keepdims") == 0 && PyBool_Check(value)) {
       keepdims = value == Py_True;
-    } else if (which >= kStd && PyUnicode_CompareWithASCIIString(name, "ddof") == 0 && PyLong_CheckExact(value)) {
+    } else if ((which == kStd || which == kVar || which >= kNanStd) && PyUnicode_CompareWithASCIIString(name, "ddof") == 0 && PyLong_CheckExact(value)) {
       ddof = PyLong_AsSsize_t(value);
       if (ddof == -1 && PyErr_Occurred()) PyErr_Clear();
       if (ddof < 0) return nullptr;
@@ -879,6 +1009,10 @@ PyObject* quick(Which which, PyObject* self, PyObject* const* args, Py_ssize_t c
     case kAll: return type == NPY_BOOL ? reduce(g_ufuncs[5], a, axis, Py_None, keepdims) : nullptr;
     case kStd: return variance_of(a, axis, keepdims, ddof, true);
     case kVar: return variance_of(a, axis, keepdims, ddof, false);
+    case kNanSum: return gaps_of(a, axis, keepdims, Gaps::sum, 0);
+    case kNanMean: return gaps_of(a, axis, keepdims, Gaps::mean, 0);
+    case kNanStd: return gaps_of(a, axis, keepdims, Gaps::std, ddof);
+    case kNanVar: return gaps_of(a, axis, keepdims, Gaps::var, ddof);
     default: return nullptr;
   }
 }
@@ -904,7 +1038,8 @@ PyObject* function(PyObject* const* args, Py_ssize_t count, PyObject* names) {
 }
 
 const QuickEntry kEntries[] = {{"sum", &function<kSum>}, {"mean", &function<kMean>}, {"max", &function<kMax>}, {"amax", &function<kMax>}, {"min", &function<kMin>},
-                               {"amin", &function<kMin>}, {"any", &function<kAny>}, {"all", &function<kAll>}, {"std", &function<kStd>}, {"var", &function<kVar>}};
+                               {"amin", &function<kMin>}, {"any", &function<kAny>}, {"all", &function<kAll>}, {"std", &function<kStd>}, {"var", &function<kVar>},
+                               {"nansum", &function<kNanSum>}, {"nanmean", &function<kNanMean>}, {"nanstd", &function<kNanStd>}, {"nanvar", &function<kNanVar>}};
 
 PyMethodDef g_method = {"reduce", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(&reduce_method)),
                         METH_FASTCALL | METH_KEYWORDS, nullptr};

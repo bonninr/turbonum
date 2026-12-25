@@ -74,7 +74,7 @@ def _routed(original, fast, quick=""):
         except Exception:  # the original reports it
             found = None
         if found is None:
-            return original(*args, **kwargs)
+            return NotImplemented  # C++ calls the original: a warning names the line that called
         return None if found is kernels.DONE else found
 
     at = 1 if fast in (kernels.searchsorted, kernels.einsum) else 0  # the argument whose size counts
@@ -105,9 +105,15 @@ FUNCTIONS = {
     "convolve": kernels.convolve,
     "dot": kernels.dot,
     "einsum": kernels.einsum,
+    "nan_to_num": kernels.nan_to_num,
+    "loadtxt": kernels.loadtxt,
+    "savetxt": kernels.savetxt,
 }
 # Functions that C++ does alone, by the names it knows them by.
-QUICK = {name: name for name in "sum mean max amax min amin any all std var eye roll dot median".split()}
+QUICK = {
+    name: name
+    for name in "sum mean max amax min amin any all std var nansum nanmean nanstd nanvar eye roll dot median".split()
+}
 QUICK_LINALG = ("inv", "solve", "norm")
 # Where numpy's own functions look for these.
 _ALSO = {

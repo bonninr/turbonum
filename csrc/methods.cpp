@@ -606,7 +606,8 @@ PyObject* rolled(PyArrayObject* a, const npy_intp* shifts, const int* axes, int 
     return made;
   }
   Py_BEGIN_ALLOW_THREADS
-  const npy_intp pieces = share(dense ? bytes : 2 * bytes, 1 << 17);
+  // Items that lie apart bring a line of the cache each.
+  const npy_intp pieces = share(dense ? bytes : bytes / unit * std::clamp<npy_intp>(step, unit, 64), 1 << 18);
   if (lines >= 2 * pieces || unit != 1) {
     run(static_cast<int>(std::min(pieces, lines)), [&](int t) {
       const npy_intp all = std::min(pieces, lines);

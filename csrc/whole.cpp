@@ -579,6 +579,97 @@ PyObject* whole(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* nam
   return Py_NewRef(reinterpret_cast<PyObject*>(made));
 }
 
+// ufunc(a, b, out=o, where=mask): the loop runs over each stretch of places
+// that the mask names, as in numpy. nullptr without an error for all else.
+PyObject* masked(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  constexpr int kAxes = 8;
+  const int nin = w.ufunc->nin;
+  if (count != nin || PyTuple_GET_SIZE(names) != 2) return nullptr;
+  PyObject *out = nullptr, *mask = nullptr;
+  for (int i = 0; i < 2; ++i) {
+    PyObject* name = PyTuple_GET_ITEM(names, i);
+    if (PyUnicode_CompareWithASCIIString(name, "out") == 0) out = args[count + i];
+    else if (PyUnicode_CompareWithASCIIString(name, "where") == 0) mask = args[count + i];
+  }
+  if (out && PyTuple_CheckExact(out) && PyTuple_GET_SIZE(out) == 1) out = PyTuple_GET_ITEM(out, 0);
+  if (!out || !mask || !PyArray_CheckExact(out) || !PyArray_CheckExact(mask)) return nullptr;
+  auto *o = reinterpret_cast<PyArrayObject*>(out), *m = reinterpret_cast<PyArrayObject*>(mask);
+  const int ndim = PyArray_NDIM(o);
+  const npy_intp total = PyArray_SIZE(o);
+  if (PyArray_TYPE(m) != NPY_BOOL || ndim == 0 || ndim > kAxes || total < 256 || !PyArray_ISBEHAVED(o) || !no_overlap(o) || !apart(m, o)) return nullptr;
+  std::array<int, kMaxArgs> given{};
+  for (int i = 0; i < nin; ++i)
+    if ((given[static_cast<std::size_t>(i)] = type_of(args[i])) < 0) return nullptr;
+  const Resolved r = resolve(w, given);
+  if (!r.loop || PyArray_TYPE(o) != r.types[static_cast<std::size_t>(nin)]) return nullptr;
+  if (waiting() && !settle_all()) return nullptr;
+  Ref ops[kMaxArgs];
+  std::array<std::array<npy_intp, kAxes>, kMaxArgs + 1> steps{};  // of the inputs, the result and the mask
+  std::array<char*, kMaxArgs + 1> data{};
+  const auto lay = [&](std::size_t k, PyArrayObject* a) {
+    const int behind = ndim - PyArray_NDIM(a);
+    if (behind < 0) return false;
+    data[k] = PyArray_BYTES(a);
+    for (int d = 0; d < PyArray_NDIM(a); ++d) {
+      const npy_intp n = PyArray_DIM(a, d);
+      if (n != 1 && n != PyArray_DIM(o, behind + d)) return false;
+      steps[k][static_cast<std::size_t>(behind + d)] = n == 1 ? 0 : PyArray_STRIDE(a, d);
+    }
+    return true;
+  };
+  for (int i = 0; i < nin; ++i) {
+    const auto k = static_cast<std::size_t>(i);
+    const bool array = PyArray_CheckExact(args[i]);
+    if (array && !PyArray_EquivTypenums(given[k], r.types[k])) return nullptr;
+    ops[i].set(array ? Py_NewRef(args[i]) : as_array(args[i], given[k], r.types[k]));
+    if (!ops[i].o) return PyErr_Clear(), nullptr;
+    PyArrayObject* a = ops[i].array();
+    if (!PyArray_ISBEHAVED_RO(a) || !lay(k, a) || (array && PyArray_NDIM(a) && !apart(a, o))) return nullptr;
+  }
+  const auto last = static_cast<std::size_t>(nin), sign = last + 1, inner = static_cast<std::size_t>(ndim - 1);
+  if (!lay(last, o) || !lay(sign, m)) return nullptr;
+  const npy_intp line = PyArray_DIM(o, ndim - 1), lines = total / line;
+  const npy_intp pieces = threads() < 2 || is_inline() ? 1 : std::clamp<npy_intp>(total / (1 << 14), 1, std::min<npy_intp>(lines, 3 * threads()));
+  std::atomic<int> raised{0};
+  const Loop& f = *r.loop;
+  Py_BEGIN_ALLOW_THREADS
+  run(static_cast<int>(pieces), [&](int t) {
+    watched(raised, [&] {
+      for (npy_intp row = lines * t / pieces; row < lines * (t + 1) / pieces; ++row) {
+        std::array<char*, kMaxArgs + 1> at = data;
+        for (npy_intp k = ndim - 1, rest = row; k-- > 0 && rest;) {
+          const npy_intp d = PyArray_DIM(o, static_cast<int>(k)), own = rest % d;
+          for (std::size_t j = 0; j <= sign; ++j) at[j] += own * steps[j][static_cast<std::size_t>(k)];
+          rest /= d;
+        }
+        const char* named = at[sign];
+        const npy_intp by = steps[sign][inner];
+        npy_intp strides[kMaxArgs];
+        for (std::size_t j = 0; j <= last; ++j) strides[j] = steps[j][inner];
+        for (npy_intp i = 0; i < line;) {
+          npy_intp end = line;
+          if (by) {
+            while (i < line && !named[i * by]) ++i;
+            for (end = i; end < line && named[end * by];) ++end;
+          } else if (!*named) {
+            break;
+          }
+          if (end == i) break;
+          char* here[kMaxArgs];
+          for (std::size_t j = 0; j <= last; ++j) here[j] = at[j] + i * strides[j];
+          run_piece(f, here, end - i, strides, r.data);
+          i = end;
+        }
+      }
+    });
+  });
+  Py_END_ALLOW_THREADS
+  const int flags = numpys_flags(raised);
+  if (flags && PyUFunc_GiveFloatingpointErrors(w.ufunc->name, flags) < 0) return nullptr;
+  ++g_taken;
+  return Py_NewRef(out);
+}
+
 PyObject* call(PyObject* self, PyObject* const* args, std::size_t flags, PyObject* names) {
   Whole* w = find(self);
   const Py_ssize_t count = PyVectorcall_NARGS(flags);
@@ -593,6 +684,10 @@ PyObject* call(PyObject* self, PyObject* const* args, std::size_t flags, PyObjec
       if (PyArray_CheckExact(args[i])) most = std::max(most, PyArray_SIZE(reinterpret_cast<PyArrayObject*>(args[i])));
     if (most > 0 && most <= kFew && count == w->ufunc->nin && !names && !waiting()) {
       PyObject* found = little(*w, args);
+      if (found || PyErr_Occurred()) return found;
+    }
+    if (names && PyTuple_GET_SIZE(names) == 2) {
+      PyObject* found = masked(*w, args, count, names);
       if (found || PyErr_Occurred()) return found;
     }
     if (most >= 160) {

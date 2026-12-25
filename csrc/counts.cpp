@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include <vector>
 
@@ -242,11 +243,86 @@ py::object pack(const std::vector<py::array>& columns) {
   return out;
 }
 
+// numpy.searchsorted for a few edges in order: how many of them lie below each
+// number, with `equal` also those equal to it. NaN comes after all.
+template <class T, class In>
+void count_below(const In* v, npy_intp n, const std::vector<T>& edges, bool equal, npy_intp* out) {
+  for (npy_intp i = 0; i < n; ++i) out[i] = 0;
+  for (const T e : edges) {
+    if (equal)
+      for (npy_intp i = 0; i < n; ++i) out[i] += !(static_cast<T>(v[i]) < e);
+    else
+      for (npy_intp i = 0; i < n; ++i) out[i] += !(static_cast<T>(v[i]) <= e);
+  }
+}
+
+py::object below(const std::vector<double>& edges, const py::array& v, bool equal) {
+  if (!PyArray_ISCARRAY_RO(raw(v))) return py::none();
+  PyObject* made = PyArray_SimpleNew(PyArray_NDIM(raw(v)), PyArray_DIMS(raw(v)), NPY_INTP);
+  if (!made) throw py::error_already_set();
+  py::object out = py::reinterpret_steal<py::object>(made);
+  auto* to = static_cast<npy_intp*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(made)));
+  const npy_intp n = PyArray_SIZE(raw(v));
+  const void* from = PyArray_DATA(raw(v));
+  bool known;
+  {
+    const py::gil_scoped_release free;
+    known = with_number(v, [&](auto zero) {
+      using In = decltype(zero);
+      constexpr npy_intp kBlock = 1024;
+      const npy_intp pieces = share(n, (1 << 16) / static_cast<npy_intp>(edges.size() + 1)), blocks = (n + kBlock - 1) / kBlock;
+      run(static_cast<int>(pieces), [&](int t) {
+        for (npy_intp b = blocks * t / pieces; b < blocks * (t + 1) / pieces; ++b)
+          count_below(static_cast<const In*>(from) + b * kBlock, std::min(kBlock, n - b * kBlock), edges, equal, to + b * kBlock);
+      });
+    });
+  }
+  return known ? out : py::none();
+}
+
+// numpy.nan_to_num of an array of float32 or float64, as a new one.
+template <class T>
+void fill_odd(const T* a, npy_intp n, T nan, T most, T least, T* out) {
+  constexpr T kInf = std::numeric_limits<T>::infinity();
+  for (npy_intp i = 0; i < n; ++i) {
+    T v = a[i];
+    v = v == kInf ? most : v;
+    v = v == -kInf ? least : v;
+    out[i] = v == v ? v : nan;
+  }
+}
+
+py::object nan_to_num(const py::array& a, double nan, const py::object& most, const py::object& least) {
+  const int type = PyArray_TYPE(raw(a));
+  if (!PyArray_ISCARRAY_RO(raw(a)) || (type != NPY_FLOAT && type != NPY_DOUBLE)) return py::none();
+  PyObject* made = PyArray_SimpleNew(PyArray_NDIM(raw(a)), PyArray_DIMS(raw(a)), type);
+  if (!made) throw py::error_already_set();
+  py::object out = py::reinterpret_steal<py::object>(made);
+  void* to = PyArray_DATA(reinterpret_cast<PyArrayObject*>(made));
+  const void* from = PyArray_DATA(raw(a));
+  const npy_intp n = PyArray_SIZE(raw(a));
+  const auto fill = [&](auto zero) {
+    using T = decltype(zero);
+    const T high = most.is_none() ? std::numeric_limits<T>::max() : static_cast<T>(most.cast<double>());
+    const T low = least.is_none() ? std::numeric_limits<T>::lowest() : static_cast<T>(least.cast<double>());
+    const py::gil_scoped_release free;
+    const npy_intp pieces = share(n * static_cast<npy_intp>(sizeof(T)), 1 << 17);
+    run(static_cast<int>(pieces), [&](int t) {
+      const npy_intp lo = n * t / pieces;
+      fill_odd(static_cast<const T*>(from) + lo, n * (t + 1) / pieces - lo, static_cast<T>(nan), high, low, static_cast<T*>(to) + lo);
+    });
+  };
+  type == NPY_FLOAT ? fill(0.0f) : fill(0.0);
+  return out;
+}
+
 }  // namespace
 
 void add_counts(py::module_& m) {
   m.def("histogram", &histogram_array, py::arg("a"), py::arg("first"), py::arg("extent"), py::arg("edges"));
   m.def("count_small", &count_small, py::arg("a"), py::arg("least"));
+  m.def("below", &below, py::arg("edges"), py::arg("v"), py::arg("equal"));
+  m.def("nan_to_num", &nan_to_num, py::arg("a"), py::arg("nan"), py::arg("most"), py::arg("least"));
   m.def("pack", &pack, py::arg("columns"));
 }
 

@@ -97,7 +97,10 @@ PyObject* call(PyObject* self, PyObject* const* args, std::size_t flags, PyObjec
     for (; i < n && PyArray_CheckExact(items[i]); ++i) total += PyArray_SIZE(reinterpret_cast<PyArrayObject*>(items[i]));
     if (n > 0 && i == n && total < r->most) return PyObject_Vectorcall(r->small, args, flags, names);
   }
-  return PyObject_Vectorcall(r->large, args, flags, names);
+  PyObject* made = PyObject_Vectorcall(r->large, args, flags & ~PY_VECTORCALL_ARGUMENTS_OFFSET, names);
+  if (made != Py_NotImplemented) return made;
+  Py_DECREF(made);
+  return PyObject_Vectorcall(r->small, args, flags, names);
 }
 
 PyObject* make(PyTypeObject* type, PyObject* args, PyObject*) {

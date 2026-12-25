@@ -425,6 +425,11 @@ bool evaluate(const Tree& tree, PyArrayObject* result) {
   std::array<std::atomic<int>, kNodes> raised{};
   double worth = 0;
   for (const Node& n : tree.nodes) worth += static_cast<double>(tree.total) / static_cast<double>(n.loop ? n.loop->grain.load(std::memory_order_relaxed) : npy_intp{1} << 16);
+  // Items that lie apart bring a line of the cache each.
+  const auto apart = [&](npy_intp step, npy_intp size) { worth += static_cast<double>(tree.total) * static_cast<double>(std::clamp<npy_intp>(std::abs(step), size, 64) - size) / (1 << 18); };
+  for (std::size_t j = 0; j < tree.leaves.size(); ++j)
+    if (!tree.leaves[j].constant) apart(plan.steps[j][static_cast<std::size_t>(plan.axes - 1)], tree.leaves[j].size);
+  apart(plan.out[static_cast<std::size_t>(plan.axes - 1)], tree.nodes.back().size);
   const npy_intp unit = plan.rows || plan.lines() >= 4 * threads() ? plan.line : 64;
   const npy_intp units = tree.total / unit;
   npy_intp pieces = threads() < 2 || is_inline() ? 1 : std::clamp<npy_intp>(static_cast<npy_intp>(worth), 1, 3 * threads());
@@ -561,6 +566,24 @@ bool settle(PyObject* array) {
   if (!t_waiting) return true;
   const auto tree = take(array);
   return !tree || evaluate(*tree, tree->result);
+}
+
+bool is_waiting(PyObject* array) {
+  if (!t_waiting) return false;
+  const auto& all = held();
+  return std::any_of(all.begin(), all.end(), [&](const auto& t) { return reinterpret_cast<PyObject*>(t->result) == array; });
+}
+
+int settle_into(PyObject* array, PyArrayObject* out) {
+  const auto tree = take(array);
+  if (!tree) return 0;
+  PyArrayObject* r = tree->result;
+  // Known to the interpreter's stack and to the tree, and to nobody else.
+  bool fit = Py_REFCNT(array) == 2 && PyArray_ISBEHAVED(out) && PyArray_TYPE(out) == PyArray_TYPE(r) && same_shape(out, tree->ndim, tree->shape.data()) && no_overlap(out);
+  for (const Leaf& l : tree->leaves) fit = fit && (!l.array || l.constant || apart(l.array, out));
+  fit = fit && !may_raise();
+  if (!evaluate(*tree, fit ? out : r)) return -1;
+  return fit;
 }
 
 PyObject* chained(const Call& c) {

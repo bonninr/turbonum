@@ -7,10 +7,13 @@ original then runs and reports what is wrong itself.
 """
 from __future__ import annotations
 
+import contextlib
 import functools
+import os
+import re
 
 import numpy as np
-from numpy.lib import _histograms_impl
+from numpy.lib import _histograms_impl, _npyio_impl
 
 from . import _core, split
 
@@ -20,6 +23,7 @@ MIN_PLACES = 1 << 19  # items to look through for those that are not zero
 MIN_WORK = 1 << 21    # products of a sliding sum
 MOST_SLID = 8192      # items that slide along; longer sums are cut by BLAS itself
 MIN_DOT = 1 << 12     # products of whole numbers
+MIN_TEXT = 1 << 14    # bytes of a file
 MIN_ITEMS = 1 << 17   # of an array, before its rows are shared out
 _TYPES = {np.dtype(c).num for c in "dfilqILQ"}  # C types: 'l' and 'q' may be the same size
 _BOOL = np.dtype(bool).num
@@ -121,10 +125,17 @@ def bincount(original, x, /, weights=None, minlength=0):
     return found if found is not None or not _long(x) or x.dtype.kind != "i" else _core.bincount(x, minlength)
 
 
+def _exact(dtype, range) -> bool:
+    """Whether numbers of this type compare with the ends of a range as float64."""
+    if dtype != np.float64 and (dtype.kind == "f" or dtype.itemsize > 4):
+        return False
+    return type(range) in (tuple, list) and all(type(x) is float or (type(x) is int and abs(x) < 1 << 53) for x in range)
+
+
 def histogram(original, a, bins=10, range=None, density=None, weights=None):
     if not _solid(a) or a.dtype.kind not in "fiu" or a.itemsize > 8 or not a.dtype.isnative or type(bins) is not int or not 0 < bins <= 1 << 16:
         return None
-    if density or weights is not None or (range is not None and a.dtype != np.float64) or (a.dtype.kind == "f" and a.itemsize < 4):
+    if density or weights is not None or (range is not None and not _exact(a.dtype, range)) or (a.dtype.kind == "f" and a.itemsize < 4):
         return None
     a = a.reshape(-1)
     edges, uniform = _histograms_impl._get_bin_edges(a, bins, range, None)
@@ -371,7 +382,37 @@ def convolve(original, a, v, mode="full"):
     return _slid(a, v[::-1], mode)
 
 
+def _few_edges(a, v, side, sorter):
+    if sorter is not None or side not in ("left", "right") or v.dtype.kind not in "fiu" or a.dtype.kind not in "fiu":
+        return None
+    kind = np.result_type(a, v)
+    whole = kind.kind != "f"
+    if not v.dtype.isnative or v.itemsize > 8 or a.itemsize > 8 or (whole and v.itemsize == 8) or (kind.itemsize < 8 and not whole):
+        if not (kind == v.dtype == np.float32):
+            return None
+    edges = a.astype(kind).astype(np.float64).tolist()
+    # In order, without NaN, and small enough to be exact as float64.
+    if any(not x <= y for x, y in zip(edges, edges[1:])) or edges[-1] != edges[-1] or (whole and max(-edges[0], edges[-1]) > 1 << 53):
+        return None
+    return _core.below(edges, v, side == "right")
+
+
+def nan_to_num(original, x, copy=True, nan=0.0, posinf=None, neginf=None):
+    if copy is not True or type(x) is not np.ndarray or x.dtype.metadata is not None or any(type(k) not in (float, int, type(None)) for k in (nan, posinf, neginf)):
+        return None
+    if x.dtype == np.float32 and any(abs(k) > 1 << 24 for k in (nan, posinf, neginf) if k is not None):
+        return None  # which may warn
+    return _core.nan_to_num(x, nan, posinf, neginf)
+
+
+MOST_EDGES = 32  # among which looking at each is faster than halving
+
+
 def searchsorted(original, a, v, side="left", sorter=None):
+    if type(v) is np.ndarray and type(a) is np.ndarray and a.ndim == 1 and 0 < a.size <= MOST_EDGES and v.size >= 2048:
+        found = _few_edges(a, v, side, sorter)
+        if found is not None:
+            return found
     if not _plain(a) or not _plain(v) or a.dtype != v.dtype or a.ndim != 1 or v.size < MIN_ITEMS:
         return None
     if sorter is not None or side not in ("left", "right") or not 0 < a.size <= MOST_POINTS * v.size:
@@ -470,3 +511,68 @@ def einsum(original, *args, **kwargs):
     if split.pieces(lambda a, b: job(a) if b is None else job(a, b), [(a, b) for a in first for b in second]) is None:
         return None
     return made
+
+
+_PACKED = (".gz", ".bz2", ".xz", ".lzma")  # numpy opens these by their names
+_FORM = re.compile(r"%(\d{0,2})(?:\.(\d{1,2}))?([defgi])")
+
+
+def _plain_path(name):
+    """The path of a file that lies there as it is, or None."""
+    if type(name) is not str:
+        if not isinstance(name, os.PathLike):
+            return None
+        name = os.fspath(name)
+    if type(name) is not str or "://" in name or name.endswith(_PACKED):
+        return None
+    return name
+
+
+def loadtxt(original, fname, dtype=float, comments="#", delimiter=None, converters=None, skiprows=0, usecols=None, unpack=False, ndmin=0,
+            encoding=None, max_rows=None, *, quotechar=None, like=None):
+    path = _plain_path(fname)
+    if path is None or not os.path.isfile(path) or os.path.getsize(path) < MIN_TEXT:
+        return None
+    if dtype not in (float, np.float64) or any(x is not None for x in (converters, usecols, max_rows, quotechar, like)):
+        return None
+    if type(skiprows) is not int or skiprows < 0 or type(unpack) is not bool or type(ndmin) is not int or not 0 <= ndmin <= 2 or encoding not in (None, "utf-8", "latin1", "ascii"):
+        return None
+    for sign in (comments, delimiter):
+        if sign is not None and (type(sign) is not str or len(sign) != 1 or not " " < sign < "\x7f" and sign != "\t" or sign.isalnum() or sign in "+-._\"'"):
+            return None
+    if comments == delimiter:
+        return None
+    with open(path, "rb") as file:
+        text = file.read()
+    found = _core.read_table(text, delimiter or "", comments or "", skiprows)
+    if found is None:
+        return None
+    found = _npyio_impl._ensure_ndmin_ndarray(found, ndmin=ndmin)
+    return found.T if unpack else found
+
+
+def savetxt(original, fname, X, fmt="%.18e", delimiter=" ", newline="\n", header="", footer="", comments="# ", encoding=None):
+    path = _plain_path(fname)
+    if path is None or type(X) is not np.ndarray or X.ndim not in (1, 2) or X.size < 1024 or X.dtype.kind not in "fiu" or not X.dtype.isnative:
+        return None
+    if any(type(x) is not str for x in (fmt, delimiter, newline, header, footer, comments)) or not (delimiter + newline).isascii() or "%" in delimiter:
+        return None
+    form = _FORM.fullmatch(fmt)
+    if form is None or form[1].startswith("0") or (form[3] in "di" and (form[2] or X.dtype.kind == "f")):
+        return None
+    rows = X.reshape(-1, 1) if X.ndim == 1 else X
+    how = "d" if form[3] == "i" else form[3], int(form[1] or 0), int(form[2] or 6), delimiter, newline
+    many = max(1, (1 << 20) // rows.shape[1])
+    first = _core.write_table(rows[:many], *how)
+    if first is None:
+        return None
+    open(path, "wt").close()
+    with contextlib.closing(np.lib._datasource.open(path, "wt", encoding=encoding)) as file:
+        if header:
+            file.write(comments + header.replace("\n", "\n" + comments) + newline)
+        file.write(first)
+        for at in range(many, len(rows), many):
+            file.write(_core.write_table(rows[at : at + many], *how))
+        if footer:
+            file.write(comments + footer.replace("\n", "\n" + comments) + newline)
+    return DONE

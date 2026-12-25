@@ -39,6 +39,10 @@ bool waiting();
 npy_intp least_chain();  // fewest elements
 bool settle_all();  // false with an error set
 bool settle(PyObject* array);
+bool is_waiting(PyObject* array);
+// Computes it straight into `out` if that gives the same: 1 done, 0 it lies in
+// `array` as others do, -1 with an error set.
+int settle_into(PyObject* array, PyArrayObject* out);
 
 // Whether numpy, had it computed what is held back, would write this call's
 // result over the right operand, which then comes first.

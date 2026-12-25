@@ -60,7 +60,7 @@ struct Frame {
 
 enum Op : std::uint8_t {
   other, binary_op, compare_op, unary_negative, unary_invert, call, call_kw, load_fast, load_fast_two, load_const, load_global, load_name,
-  load_deref, load_attr, push_null, build_slice, build_tuple, binary_subscr, binary_slice, nop, extended
+  load_deref, load_attr, push_null, build_slice, build_tuple, binary_subscr, binary_slice, store_subscr, store_slice, nop, extended
 };
 
 Op g_ops[256] = {};
@@ -314,6 +314,14 @@ Plan look(PyCodeObject* code, const Code& c, int at) {
         stack.push_back({Thing::value, 0, {}});
         break;
       }
+      case store_subscr:
+      case store_slice: {  // a[...] = result
+        for (int i = 0; i < (u.op == store_slice ? 2 : 1); ++i)
+          if (Thing key = pop(); !need(key, Must::index)) return plan;
+        if (Thing base = pop(); !need(base, Must::array) || pop().from != Thing::result) return plan;
+        plan.possible = c.line[static_cast<std::size_t>(at)] == line;
+        return plan;
+      }
       case unary_negative:
       case unary_invert: {
         Thing t = pop();
@@ -563,6 +571,7 @@ void set_instructions(PyObject* numbers, PyObject* caches) {
       {"CALL", call}, {"CALL_KW", call_kw}, {"LOAD_FAST", load_fast}, {"LOAD_FAST_LOAD_FAST", load_fast_two}, {"LOAD_CONST", load_const},
       {"LOAD_GLOBAL", load_global}, {"LOAD_NAME", load_name}, {"LOAD_DEREF", load_deref}, {"LOAD_ATTR", load_attr}, {"PUSH_NULL", push_null},
       {"BUILD_SLICE", build_slice}, {"BUILD_TUPLE", build_tuple}, {"BINARY_SUBSCR", binary_subscr}, {"BINARY_SLICE", binary_slice},
+      {"STORE_SUBSCR", store_subscr}, {"STORE_SLICE", store_slice},
       {"NOP", nop}, {"EXTENDED_ARG", extended}};
   PyObject *key, *value;
   Py_ssize_t pos = 0;

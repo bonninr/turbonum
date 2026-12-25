@@ -80,6 +80,12 @@ struct Walk {
   }
 };
 
+// What a walk moves through the caches: items that lie apart bring a line each.
+npy_intp traffic(const Walk& w) {
+  const npy_intp far = std::max(std::abs(w.to[0]), std::abs(w.from[0]));
+  return w.total * std::clamp<npy_intp>(far, w.size, 64);
+}
+
 template <class T>
 void copy_lines(char* to, const char* from, npy_intp lines, npy_intp n, const Walk& w) {
   const npy_intp ts = w.to[0], fs = w.from[0], tl = w.axes > 1 ? w.to[1] : 0, fl = w.axes > 1 ? w.from[1] : 0;
@@ -105,7 +111,7 @@ void copy_lines(char* to, const char* from, npy_intp lines, npy_intp n, const Wa
 
 template <class T>
 void copy(char* to, const char* from, const Walk& w) {
-  const npy_intp line = w.dims[0], lines = w.total / line, pieces = pieces_of(w.total * w.size);
+  const npy_intp line = w.dims[0], lines = w.total / line, pieces = pieces_of(traffic(w));
   const bool whole = lines >= 4 * pieces;
   run(static_cast<int>(pieces), [&](int t) {
     npy_intp lo, hi;  // items
@@ -302,9 +308,43 @@ bool copy_all(PyArrayObject* to, PyArrayObject* from) {
   return known;
 }
 
+// The same for an array whose items lie apart.
+bool fill_apart(PyArrayObject* to, const char* item) {
+  const Walk w(to, to);
+  const npy_intp pieces = pieces_of(traffic(w));
+  if (pieces < 2 || !plain(to) || !PyArray_ISBEHAVED(to)) return false;
+  bool known;
+  Py_BEGIN_ALLOW_THREADS
+  known = by_size(w.size, [&](auto kind) {
+    using T = decltype(kind);
+    T v;
+    std::memcpy(&v, item, sizeof(T));
+    run(static_cast<int>(pieces), [&](int t) {
+      for (npy_intp lo = w.total * t / pieces, hi = w.total * (t + 1) / pieces; lo < hi;) {
+        npy_intp row = lo / w.dims[0];
+        const npy_intp column = lo - row * w.dims[0], n = std::min(w.dims[0] - column, hi - lo), step = w.to[0];
+        char* o = PyArray_BYTES(to) + column * step;
+        for (int k = 1; k < w.axes && row; ++k) {
+          const auto x = static_cast<std::size_t>(k);
+          o += row % w.dims[x] * w.to[x];
+          row /= w.dims[x];
+        }
+        if (step == static_cast<npy_intp>(sizeof(T))) std::fill_n(reinterpret_cast<T*>(o), n, v);
+        else for (npy_intp i = 0; i < n; ++i) *reinterpret_cast<T*>(o + i * step) = v;
+        lo += n;
+      }
+    });
+  });
+  Py_END_ALLOW_THREADS
+  g_copies += known;
+  return known;
+}
+
 bool fill_all(PyArrayObject* to, const char* item) {
-  const npy_intp n = PyArray_SIZE(to), bytes = PyArray_NBYTES(to), pieces = pieces_of(bytes);
-  if (pieces < 2 || !PyArray_IS_C_CONTIGUOUS(to)) return false;
+  const npy_intp n = PyArray_SIZE(to), bytes = PyArray_NBYTES(to);
+  if (!PyArray_IS_C_CONTIGUOUS(to)) return fill_apart(to, item);
+  const npy_intp pieces = pieces_of(bytes);
+  if (pieces < 2) return false;
   const bool past = worth_streaming(static_cast<std::size_t>(bytes));
   bool known;
   Py_BEGIN_ALLOW_THREADS

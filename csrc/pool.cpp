@@ -261,6 +261,7 @@ class Pool {
       const auto lock = hold();
       job_ = job;
       open_.store(limit - 1, std::memory_order_relaxed);
+      tasks_.store(tasks, std::memory_order_relaxed);
       from_.store(limit <= Seats::instance().cores() ? Seats::instance().mine(0).core : -1, std::memory_order_relaxed);
       generation_.fetch_add(1, std::memory_order_release);
       asleep = asleep_;
@@ -340,11 +341,14 @@ class Pool {
     const auto until = Clock::now() + kLinger;
     for (int k = 1;; ++k) {
       if (const std::uint64_t now = generation_.load(std::memory_order_acquire); now != seen) {
-        // A small job goes to cores that do nothing else, if there are any.
+        // A small job goes to cores that do nothing else, if there are any, and
+        // to those that had its part of the arrays the last time.
         if (const int from = from_.load(std::memory_order_relaxed); from >= 0) {
           const Seats::Seat seat = Seats::instance().mine(0);
-          if (seat.second || seat.core == from)
-            for (int j = 0; j < kGiveWay && open_.load(std::memory_order_relaxed) > 0; ++j) relax();
+          const std::int64_t tasks = tasks_.load(std::memory_order_relaxed), count = Seats::instance().count();
+          const bool other = seat.at > 0 && tasks * seat.at / count == tasks * (seat.at - 1) / count;
+          if (const int wait = (seat.second || seat.core == from ? kGiveWay : 0) + (other ? 2 * kGiveWay : 0))
+            for (int j = 0; j < wait && open_.load(std::memory_order_relaxed) > 0; ++j) relax();
         }
         if (open_.load(std::memory_order_relaxed) > 0 && open_.fetch_sub(1, std::memory_order_relaxed) > 0) return true;
         seen = now;
@@ -360,6 +364,7 @@ class Pool {
   std::shared_ptr<Job> job_;
   std::atomic<std::uint64_t> generation_{0};
   std::atomic<int> open_{0};   // workers that the newest job still has room for
+  std::atomic<int> tasks_{0};  // of the newest job
   std::atomic<int> from_{-1};  // the core that a small one comes from
   int asleep_ = 0;
   // Not where waiting awake takes the time of others: in a container with the
