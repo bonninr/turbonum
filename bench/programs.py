@@ -661,4 +661,6 @@ def sound():
 
 
 if __name__ == "__main__":
+    import more_programs  # noqa: F401
+
     main("turbonum")
