@@ -87,24 +87,53 @@ Speed-up over numpy 2.5.5, 2,000,000 values, 24 threads on a 12-core Ryzen 9 590
 | sort, 1000 items | 5.66 | 3.69 | 1.53x |
 | geometric mean of 44 cases | | | **17.53x** |
 
-Whole programs, over made-up data of a realistic size, on the same processor: the median of 5 rounds, and one run in a new process (`python bench/programs.py --rounds 5`, and with `--first`):
+Forty whole programs from well-known tutorials, over made-up data of a realistic size, 24 threads on a 12-core Ryzen 9 3900X with Linux: the median of 3 rounds (`python bench/programs.py --rounds 3`). Results are identical in all of them:
 
-| Program | numpy ms | turbonum ms | Faster | First run |
-|---|---|---|---|---|
-| web log: visitors, sessions, best users | 354.7 | 23.3 | 15.22x | 11.98x |
-| 1,000 bodies that attract each other | 694.8 | 55.7 | 12.48x | 8.71x |
-| k-means, 200,000 points | 624.5 | 55.5 | 11.25x | 10.57x |
-| heat in a plate, 100 steps | 273.6 | 33.6 | 8.15x | 11.56x |
-| photo: contrast, blur, edges, thumbnail | 206.0 | 28.1 | 7.34x | 5.07x |
-| sensor: gaps, spikes, sums by hour | 139.6 | 23.8 | 5.87x | 4.57x |
-| Monte Carlo of 20,000 price paths | 122.1 | 20.9 | 5.85x | 3.43x |
-| 5,000 random walks | 48.1 | 9.1 | 5.29x | 3.89x |
-| Mandelbrot set | 124.7 | 25.4 | 4.91x | 4.66x |
-| Black-Scholes, 1,000,000 options | 51.7 | 11.0 | 4.71x | 3.61x |
-| game of life | 37.3 | 29.8 | 1.25x | 3.07x |
-| picture from a few singular values | 183.9 | 185.2 | 0.99x | 1.00x |
-| neural network of two layers | 99.1 | 100.8 | 0.98x | 1.06x |
-| geometric mean | | | **4.77x** | **4.37x** |
+| Program | numpy ms | turbonum ms | Faster |
+|---|---|---|---|
+| web log | 397.4 | 29.6 | 13.43x |
+| distances on earth | 74.6 | 7.1 | 10.51x |
+| table of text | 52.9 | 6.0 | 8.82x |
+| photo | 209.4 | 30.3 | 6.91x |
+| k means | 549.4 | 81.3 | 6.76x |
+| vegetation | 155.2 | 23.4 | 6.63x |
+| perlin noise | 945.6 | 146.1 | 6.47x |
+| n body | 443.6 | 80.2 | 5.53x |
+| hillshade | 127.2 | 24.2 | 5.26x |
+| mandelbrot | 270.7 | 52.7 | 5.14x |
+| random walks | 57.2 | 11.4 | 5.02x |
+| sensor | 135.1 | 27.7 | 4.88x |
+| equalize | 118.3 | 25.6 | 4.62x |
+| option prices | 62.0 | 13.7 | 4.53x |
+| heat | 380.3 | 84.7 | 4.49x |
+| moving averages | 36.7 | 8.2 | 4.48x |
+| salesman | 334.5 | 83.3 | 4.02x |
+| portfolio risk | 114.3 | 29.0 | 3.94x |
+| flock | 294.5 | 81.3 | 3.62x |
+| portfolio weights | 64.2 | 18.1 | 3.55x |
+| asian options | 155.0 | 43.8 | 3.54x |
+| kalman | 95.4 | 29.7 | 3.21x |
+| word counts | 128.2 | 41.6 | 3.08x |
+| orbits | 100.6 | 38.2 | 2.63x |
+| attention | 31.9 | 12.4 | 2.57x |
+| logistic regression | 60.3 | 24.3 | 2.48x |
+| primes | 16.6 | 7.1 | 2.34x |
+| nearest neighbours | 66.8 | 30.0 | 2.23x |
+| sound | 55.5 | 27.5 | 2.02x |
+| convolution layer | 10.2 | 5.2 | 1.96x |
+| gene expression | 36.8 | 19.1 | 1.93x |
+| softmax classifier | 102.8 | 54.4 | 1.89x |
+| game of life | 32.4 | 17.5 | 1.85x |
+| page rank | 228.2 | 130.5 | 1.75x |
+| lattice boltzmann | 327.3 | 193.1 | 1.69x |
+| reaction | 134.1 | 82.5 | 1.63x |
+| rainfall | 4.6 | 3.1 | 1.48x |
+| linear regression | 37.1 | 31.1 | 1.19x |
+| svd compression | 190.0 | 185.0 | 1.03x |
+| neural network | 112.5 | 114.5 | 0.98x |
+| geometric mean | | | **3.30x** |
+
+Programs that spend their time in products of matrices stay near 1x: numpy's own library already runs those on all cores.
 
 On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the 44 single operations with 1,000,000 values reach **3.44x**. Highest: `unique` with the inverse 39.2x, `isin` 24.1x. Lowest: `exp` of 1000 items 1.00x, `sort` of 1000 items 1.11x, `nonzero` 1.17x, `x * 2.5 + y` 1.20x.
 
