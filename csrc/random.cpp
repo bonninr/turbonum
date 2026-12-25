@@ -27,6 +27,7 @@
 
 #include "loop.h"
 #include "method.h"
+#include "parallel.h"
 #include "pool.h"
 #include "stream.h"
 #include "ziggurat.h"
@@ -98,7 +99,7 @@ constexpr int kStarts = 64;   // values whose first draw is noted
 
 template <class T>
 struct Piece {
-  std::unique_ptr<T[]> value{new T[static_cast<std::size_t>(kDraws)]};
+  T* value = nullptr;  // room for kDraws
   i64 count = 0, end = 0;  // values, and the draw after the last, from the start of the piece
   int noted = 0;
   std::int32_t starts[kStarts];
@@ -128,13 +129,15 @@ Pcg fill(Pcg from, i64 n, T* out, const Make& make) {
     p.noted = 0;
     while (at < kDraws && p.count < most) {
       if (p.noted < kStarts) p.starts[p.noted++] = static_cast<std::int32_t>(at);
-      p.value[static_cast<std::size_t>(p.count++)] = make(g, at);
+      p.value[p.count++] = make(g, at);
     }
     p.end = at;
     return g;
   };
   const i64 pieces = std::clamp<i64>(n / kDraws, 1, 2 * threads());
   std::vector<Piece<T>> all(static_cast<std::size_t>(pieces));
+  const auto values = room<T>(pieces * kDraws);
+  for (i64 t = 0; t < pieces; ++t) all[static_cast<std::size_t>(t)].value = values.get() + t * kDraws;
   std::vector<Pcg> places(static_cast<std::size_t>(pieces));
   std::vector<i64> skip(static_cast<std::size_t>(pieces)), to(static_cast<std::size_t>(pieces) + 1);
   i64 done = 0, entry = 0;  // draws of the first piece that belong to values already made
@@ -166,7 +169,7 @@ Pcg fill(Pcg from, i64 n, T* out, const Make& make) {
     const i64 used = last < 0 ? now : last + 1;
     run(static_cast<int>(used), [&](int t) {
       const auto k = static_cast<std::size_t>(t);
-      copy_bytes(out + to[k], all[k].value.get() + skip[k], static_cast<std::size_t>(std::min(to[k + 1], n) - to[k]) * sizeof(*out));
+      copy_bytes(out + to[k], all[k].value + skip[k], static_cast<std::size_t>(std::min(to[k + 1], n) - to[k]) * sizeof(*out));
     });
     if (last >= 0) {  // where the generator stands after the value that completes it
       const auto k = static_cast<std::size_t>(last);
