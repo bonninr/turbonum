@@ -69,7 +69,21 @@ def _stable(kind, stable):
     return {None: False, "quicksort": False, "stable": True, "mergesort": True}.get(kind)
 
 
+def _has_columns(x, axis) -> bool:
+    return _plain(x) and x.ndim == 2 and type(axis) is int and axis in (0, -2) and x.size >= MIN_ITEMS and x.shape[1] > 1 and x.flags.c_contiguous
+
+
+def _by_columns(function, a):
+    """function(rows) for the columns of a as rows, turned back."""
+    turned = a.T.copy()
+    count = min(a.shape[1], _core.threads(), a.size >> 15)
+    found = split.pieces(lambda lo, hi: function(turned[lo:hi]), [(a.shape[1] * t // count, a.shape[1] * (t + 1) // count) for t in range(count)])
+    return None if found is None else np.concatenate(found).T.copy()
+
+
 def sort(original, a, axis=-1, kind=None, *, stable=None):
+    if _has_columns(a, axis):
+        return _by_columns(lambda part: original(part, 1, kind, stable=stable), a)
     if _has_rows(a, axis):
         if _long(a) and _stable(kind, stable) is False:
             return _core.sort_rows(a)
@@ -81,6 +95,8 @@ def sort(original, a, axis=-1, kind=None, *, stable=None):
 
 
 def argsort(original, a, axis=-1, kind=None, *, stable=None):
+    if _has_columns(a, axis):
+        return _by_columns(lambda part: original(part, 1, kind, stable=stable), a)
     if _has_rows(a, axis):
         keep = _stable(kind, stable)
         found = _core.argsort_rows(a, keep) if _long(a) and keep is not None else None
@@ -94,9 +110,12 @@ def argsort(original, a, axis=-1, kind=None, *, stable=None):
 
 
 def unique(original, ar, return_index=False, return_inverse=False, return_counts=False, axis=None, *, equal_nan=True):
-    if not _long(ar) or not _whole(ar, axis):
+    if type(ar) is np.ndarray and ar.dtype.kind in "US" and axis is None and ar.dtype.isnative and ar.dtype.metadata is None:
+        found = _core.unique_words(ar, bool(return_index), bool(return_inverse), bool(return_counts))
+    elif not _long(ar) or not _whole(ar, axis):
         return None
-    found = _core.unique(ar, bool(return_index), bool(return_inverse), bool(return_counts), bool(equal_nan))
+    else:
+        found = _core.unique(ar, bool(return_index), bool(return_inverse), bool(return_counts), bool(equal_nan))
     if found is None:
         return None
     if return_inverse:
@@ -186,6 +205,36 @@ def where(original, condition, *choices):
         return None  # does not fit, and numpy says so
     x, y = (np.asarray(v, dtype) for v in choices)
     return _core.choose_any(condition, x, y)
+
+
+def put_along_axis(original, arr, indices, values, axis):
+    if type(arr) is not np.ndarray or type(indices) is not np.ndarray or type(axis) is not int:
+        return None
+    if type(values) in (float, int) and (arr.dtype.kind == "f" or type(values) is int and arr.dtype.kind in "iu"):
+        values = np.asarray(values, arr.dtype)
+    if type(values) is not np.ndarray:
+        return None
+    return DONE if _core.along(arr, indices, values, axis % arr.ndim if -arr.ndim <= axis else axis) else None
+
+
+def take_along_axis(original, arr, indices, axis=-1):
+    if type(arr) is not np.ndarray or type(indices) is not np.ndarray or type(axis) is not int:
+        return None
+    return _core.along(arr, indices, None, axis % arr.ndim if -arr.ndim <= axis < arr.ndim else -1)
+
+
+def _transform(original, a, n=None, axis=-1, norm=None, out=None):
+    """A Fourier transform of many lines: each on its own."""
+    if type(a) is not np.ndarray or a.ndim < 2 or type(axis) is not int or not -a.ndim <= axis < a.ndim or out is not None or a.size < MIN_ITEMS or a.dtype.kind not in "biufc":
+        return None
+    axis %= a.ndim
+    across = max((k for k in range(a.ndim) if k != axis), key=lambda k: a.shape[k])
+    if not a.flags.c_contiguous or (across and any(m > 1 for m in a.shape[:across])):
+        return None
+    return split.rows(lambda part: original(part, n, axis, norm), a, across)
+
+
+TRANSFORMS = {name: _transform for name in ("fft", "ifft", "rfft", "irfft", "hfft", "ihfft")}
 
 
 def concatenate(original, arrays, axis=0, out=None, *, dtype=None, casting="same_kind"):

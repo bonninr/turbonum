@@ -108,6 +108,8 @@ FUNCTIONS = {
     "nan_to_num": kernels.nan_to_num,
     "loadtxt": kernels.loadtxt,
     "savetxt": kernels.savetxt,
+    "put_along_axis": kernels.put_along_axis,
+    "take_along_axis": kernels.take_along_axis,
 }
 # Functions that C++ does alone, by the names it knows them by.
 QUICK = {
@@ -152,6 +154,8 @@ def install(keep: int = memory.KEEP) -> None:
     for name, ufunc in _REDUCTIONS.items():
         _undo.append(functools.partial(setattr, _methods, name, getattr(_methods, name)))
         setattr(_methods, name, ufunc.reduce)
+    _core.take_places()
+    _undo.append(_core.give_back_places)
     _core.take_indexing()
     _undo.append(_core.give_back_indexing)
     _core.take_methods()
@@ -166,6 +170,8 @@ def install(keep: int = memory.KEEP) -> None:
     for name, quick in QUICK.items():
         if name not in FUNCTIONS:
             _patch(np, name, None, (), quick)
+    for name, fast in kernels.TRANSFORMS.items():
+        _patch(np.fft, name, fast, (np.fft._pocketfft,))
     for name in QUICK_LINALG:
         _patch(np.linalg, name, None, (), name)
     if chains:  # results may be held back only if every operator is taken over

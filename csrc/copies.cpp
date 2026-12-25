@@ -174,6 +174,50 @@ PyObject* copied(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObje
 
 // ---- functions
 
+// Short pieces of each array side by side, as np.dstack puts them: some lines of
+// the result at a time, so that each is written once.
+bool weave(const std::vector<py::object>& parts, int axis, PyArrayObject* out) {
+  constexpr npy_intp kWidest = 256, kSome = 1 << 13;  // bytes
+  npy_intp lines = 1, width = PyArray_ITEMSIZE(out);
+  for (int k = 0; k < axis; ++k) lines *= PyArray_DIM(out, k);
+  npy_intp unit = width;
+  for (int k = axis + 1; k < PyArray_NDIM(out); ++k) unit *= PyArray_DIM(out, k);
+  width = unit * PyArray_DIM(out, axis);
+  if (width > kWidest || lines < 64) return false;
+  for (const py::object& p : parts)
+    if (!PyArray_IS_C_CONTIGUOUS(reinterpret_cast<PyArrayObject*>(p.ptr()))) return false;
+  struct Piece {
+    const char* from;
+    npy_intp at, bytes;
+  };
+  std::vector<Piece> pieces;
+  npy_intp at = 0;
+  for (const py::object& p : parts) {
+    auto* a = reinterpret_cast<PyArrayObject*>(p.ptr());
+    pieces.push_back({PyArray_BYTES(a), at, PyArray_DIM(a, axis) * unit});
+    at += pieces.back().bytes;
+  }
+  char* to = PyArray_BYTES(out);
+  const npy_intp many = pieces_of(2 * lines * width), some = std::max<npy_intp>(kSome / width, 1);
+  const py::gil_scoped_release free;
+  run(static_cast<int>(many), [&](int t) {
+    for (npy_intp lo = lines * t / many, end = lines * (t + 1) / many; lo < end; lo += some) {
+      const npy_intp hi = std::min(end, lo + some);
+      for (const Piece& p : pieces) {
+        const bool known = by_size(p.bytes, [&](auto kind) {
+          using T = decltype(kind);
+          const T* f = reinterpret_cast<const T*>(p.from);
+          char* o = to + p.at;
+          for (npy_intp i = lo; i < hi; ++i) std::memcpy(o + i * width, f + i, sizeof(T));
+        });
+        if (!known)
+          for (npy_intp i = lo; i < hi; ++i) std::memcpy(to + i * width + p.at, p.from + i * p.bytes, static_cast<std::size_t>(p.bytes));
+      }
+    }
+  });
+  return true;
+}
+
 py::object concatenate(const py::sequence& arrays, int axis) {
   const auto n = static_cast<Py_ssize_t>(py::len(arrays));
   std::vector<py::object> parts;
@@ -206,6 +250,10 @@ py::object concatenate(const py::sequence& arrays, int axis) {
   py::object out = py::reinterpret_steal<py::object>(made);
   auto* o = reinterpret_cast<PyArrayObject*>(made);
   char* to = PyArray_BYTES(o);
+  if (weave(parts, axis, o)) {
+    ++g_copies;
+    return out;
+  }
   for (const py::object& part : parts) {
     auto* a = reinterpret_cast<PyArrayObject*>(part.ptr());
     PyArray_Descr* d = PyArray_DESCR(o);

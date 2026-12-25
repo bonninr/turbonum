@@ -46,5 +46,7 @@ void add_copies(pybind11::module_& m);
 void add_product(pybind11::module_& m);
 void add_small(pybind11::module_& m);
 void add_text(pybind11::module_& m);
+void add_scatter(pybind11::module_& m);
+void add_words(pybind11::module_& m);
 
 }  // namespace turbo
