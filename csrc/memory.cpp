@@ -38,7 +38,7 @@ namespace {
 constexpr std::size_t kLeast = std::size_t{1} << 18;  // smaller blocks are not kept
 constexpr std::size_t kMost = SIZE_MAX - (std::size_t{1} << 22);
 constexpr std::size_t kLine = 64;  // blocks start a cache line
-constexpr std::size_t kHuge = std::size_t{2} << 20, kLeastHuge = std::size_t{4} << 20;  // large ones a page of 2 MiB, where there are such
+constexpr std::size_t kHuge = std::size_t{2} << 20, kLeastHuge = std::size_t{2} << 20;  // large ones a page of 2 MiB, where there are such
 
 struct Block {
   void* base;        // what the handler before ours returned
@@ -109,17 +109,29 @@ void* give(std::size_t size, bool zero, bool plain, bool& reused) {
     }
   }
   reused = false;
-  const std::size_t line = room >= kLeastHuge ? kHuge : kLine, all = room + line;
+  // A last page that is half used or more is a large one as well.
+  const std::size_t line = room >= kLeastHuge ? kHuge : kLine, rest = room % kHuge;
+  const std::size_t all = room + line + (line == kHuge && rest >= kHuge / 2 ? kHuge - rest : 0);
   void* base = plain ? std::malloc(all) : zero ? s.next.calloc(s.next.ctx, 1, all) : s.next.malloc(s.next.ctx, all);
   if (!base) return nullptr;
 #if defined(__linux__)
-  if (plain && room >= kLeastHuge) {  // as numpy does for its own
+  if (line == kHuge) {  // as numpy does for its own from 4 MiB on
     const auto page = (reinterpret_cast<std::uintptr_t>(base) + 4095) & ~std::uintptr_t{4095};
-    madvise(reinterpret_cast<void*>(page), room - 4096, MADV_HUGEPAGE);
+    madvise(reinterpret_cast<void*>(page), all - 4096, MADV_HUGEPAGE);
   }
 #endif
   const auto at = reinterpret_cast<std::uintptr_t>(base);
   void* user = reinterpret_cast<void*>((at + line - 1) & ~(line - 1));
+#if defined(__linux__)
+  // Threads that write to a new page of 2 MiB at the same time each have the
+  // system clear one, and all but one are thrown away. So every page is
+  // touched once beforehand. Memory of zeros stays untouched: programs count
+  // on it to cost nothing until they write.
+  if (line == kHuge && !zero && size <= s.limit) {
+    const std::size_t pages = (room + kHuge - 1) / kHuge;
+    try_run(static_cast<int>(pages), [&](int t) { static_cast<volatile char*>(user)[static_cast<std::size_t>(t) * kHuge] = 0; });
+  }
+#endif
   std::lock_guard<std::mutex> guard(s.lock);
   s.live.emplace(user, Block{base, room, all, plain});
   return user;
