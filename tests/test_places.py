@@ -169,6 +169,38 @@ def test_texts(dtype):
     _both(lambda: np.unique(few.reshape(300, 300), axis=0, return_counts=True))
 
 
+def test_chosen_again_and_again():
+    r = np.random.default_rng(8)
+    pick = r.random((256, 300)) < 0.5
+    for shape in ((256, 300), (3, 256, 300), (2, 5, 256, 300), (300, 256, 300), (256, 1), (300,), (2, 1, 300), (1, 256, 300)):
+        for dtype in ("f8", "f4", "i2", "c16"):
+            x, y = ((r.normal(size=shape) * 99).astype(dtype) for _ in range(2))
+            for a, b in ((x, y), (x, 1), (-2, y), (x, y[..., :1]), (x.astype("f4"), y), (x, y[0]), (x[::-1], y)):
+                _both(lambda: np.where(pick, a, b))
+                _both(lambda: np.where(pick[::-1], a, b))
+
+
+def test_pairs_written():
+    r = np.random.default_rng(9)
+    x = r.normal(size=(20_000, 10))
+    rows, y = np.arange(20_000), r.integers(0, 10, 20_000)
+
+    def job(i, j):
+        def run():
+            a = x.copy()
+            b = a[i, j]
+            a[i, j] -= 1
+            a[i, j] = b * 2 + np.arange(len(i))
+            a.T[j, i] = b
+            return a, b
+        return run
+
+    late = rows.copy()
+    late[-1] = 20_000
+    for i, j in ((rows, y), (rows[::-1].copy(), y), (r.integers(0, 50, 20_000), y), (rows, y - 10), (late, y), (rows, y + 1), (rows - 1, y), (np.arange(100, 5000), y[:4900])):
+        _both(job(i, j))
+
+
 def test_woven():
     r = np.random.default_rng(6)
     for dtype in ("u1", "f4", "f8", "c16"):
@@ -196,3 +228,22 @@ def test_transforms(dtype):
             _both(lambda: f(x, 0))
         for name in ("fft2", "ifft2", "rfft2", "fftn"):
             _both(lambda: getattr(np.fft, name)(x))
+
+
+def test_days_to_months_and_years():
+    r = np.random.default_rng(10)
+    days = np.arange(-800_000, 800_000)
+    some = r.integers(-900_000_000, 900_000_000, 50_000)
+    gaps = r.integers(-50_000, 50_000, 50_000)
+    gaps[r.random(50_000) < 0.1] = np.iinfo("i8").min
+    far = gaps.copy()
+    far[-1] = 5_000_000_000
+    for x in (days, days[::-1].copy(), some, np.sort(some), gaps, far, gaps.reshape(100, 500), np.asfortranarray(gaps.reshape(100, 500)), gaps[::2], days[:300], days[:3], days[:0]):
+        d = x.astype("datetime64[D]")
+        for unit in ("M", "Y", "D", "W", "h", "2M"):
+            _both(lambda: d.astype(f"datetime64[{unit}]"))
+            _both(lambda: d.astype(np.dtype(f"datetime64[{unit}]"), copy=False))
+        _both(lambda: d.astype("datetime64[M]").astype("datetime64[Y]"))
+        _both(lambda: d.astype("datetime64[2D]").astype("datetime64[M]"))
+        _both(lambda: d.astype(">M8[D]").astype("datetime64[M]"))
+        _both(lambda: x.astype("timedelta64[D]").astype("timedelta64[W]"))

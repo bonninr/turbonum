@@ -523,7 +523,7 @@ PyObject* whole(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* nam
   // Pieces of whole lines where there are many, for whichever thread is free.
   PyArrayObject* made = NpyIter_GetOperandArray(iter)[nin];
   const npy_intp line = PyArray_IS_F_CONTIGUOUS(made) && !PyArray_IS_C_CONTIGUOUS(made) ? shape[0] : shape[static_cast<std::size_t>(ndim - 1)];
-  const npy_intp pieces = std::clamp<npy_intp>(total / grain, 2, 3 * threads());
+  const npy_intp pieces = evenly(std::clamp<npy_intp>(total / grain, 2, 3 * threads()));
   const npy_intp step = total / line >= 2 * pieces ? line : std::min<npy_intp>(64, total / pieces);
   const npy_intp steps_all = total / step;
   while (static_cast<npy_intp>(its.all.size()) < std::min<npy_intp>(pieces, threads())) {
@@ -628,8 +628,16 @@ PyObject* masked(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* na
   }
   const auto last = static_cast<std::size_t>(nin), sign = last + 1, inner = static_cast<std::size_t>(ndim - 1);
   if (!lay(last, o) || !lay(sign, m)) return nullptr;
-  const npy_intp line = PyArray_DIM(o, ndim - 1), lines = total / line;
-  const npy_intp pieces = threads() < 2 || is_inline() ? 1 : std::clamp<npy_intp>(total / (1 << 14), 1, std::min<npy_intp>(lines, 3 * threads()));
+  // Along a short last axis, as of points in space, the loop would run for a few
+  // items at a time: the longest axis takes its place then.
+  std::array<npy_intp, kAxes> shape{};
+  std::copy_n(PyArray_DIMS(o), ndim, shape.begin());
+  if (const auto longest = static_cast<std::size_t>(std::max_element(shape.begin(), shape.begin() + ndim) - shape.begin()); shape[inner] < 16 && shape[longest] >= 4 * shape[inner]) {
+    std::swap(shape[inner], shape[longest]);
+    for (std::size_t j = 0; j <= sign; ++j) std::swap(steps[j][inner], steps[j][longest]);
+  }
+  const npy_intp line = shape[inner], lines = total / line;
+  const npy_intp pieces = threads() < 2 || is_inline() ? 1 : std::min(lines, evenly(std::clamp<npy_intp>(total / (1 << 14), 1, 3 * threads())));
   std::atomic<int> raised{0};
   const Loop& f = *r.loop;
   Py_BEGIN_ALLOW_THREADS
@@ -638,7 +646,7 @@ PyObject* masked(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* na
       for (npy_intp row = lines * t / pieces; row < lines * (t + 1) / pieces; ++row) {
         std::array<char*, kMaxArgs + 1> at = data;
         for (npy_intp k = ndim - 1, rest = row; k-- > 0 && rest;) {
-          const npy_intp d = PyArray_DIM(o, static_cast<int>(k)), own = rest % d;
+          const npy_intp d = shape[static_cast<std::size_t>(k)], own = rest % d;
           for (std::size_t j = 0; j <= sign; ++j) at[j] += own * steps[j][static_cast<std::size_t>(k)];
           rest /= d;
         }
@@ -649,6 +657,9 @@ PyObject* masked(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* na
         for (npy_intp i = 0; i < line;) {
           npy_intp end = line;
           if (by) {
+            if (by == 1)
+              for (std::uint64_t eight; i + 8 <= line; i += 8)
+                if (std::memcpy(&eight, named + i, 8), eight) break;
             while (i < line && !named[i * by]) ++i;
             for (end = i; end < line && named[end * by];) ++end;
           } else if (!*named) {

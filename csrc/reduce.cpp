@@ -515,7 +515,7 @@ PyObject* reduce(PyObject* self, PyArrayObject* a, PyObject* axis, PyObject* dty
       std::memset(out, kind == Kind::all ? 1 : 0, static_cast<std::size_t>(values * item));
     }
   };
-  const npy_intp worth = std::min<npy_intp>(total * std::min<npy_intp>(PyArray_ITEMSIZE(a), 8) / 8 / kGrain, 3 * threads());
+  const npy_intp worth = evenly(std::min<npy_intp>(total * std::min<npy_intp>(PyArray_ITEMSIZE(a), 8) / 8 / kGrain, 3 * threads()));
   const bool alone = worth < 2 || threads() < 2 || is_inline();
 
   // The axis to cut: one that stays, the outermost with enough to share.
@@ -542,7 +542,7 @@ again_exact:
     const bool innermost = cut + 1 == w.axes.size();
     const npy_intp unit = innermost ? std::max<npy_intp>(1, 64 / item) : 1;
     npy_intp pieces = std::min(worth, std::max<npy_intp>(1, whole_axis.size / unit));
-    if (innermost) pieces = std::max(pieces, std::min<npy_intp>(whole_axis.size / unit, whole_axis.size * item / 16384));
+    if (innermost) pieces = std::max(pieces, std::min<npy_intp>(whole_axis.size / unit, evenly(whole_axis.size * item / 16384)));
     run(static_cast<int>(std::max<npy_intp>(1, pieces)), [&](int t) {
       const npy_intp lo = whole_axis.size * t / pieces / unit * unit;
       const npy_intp hi = t + 1 == pieces ? whole_axis.size : whole_axis.size * (t + 1) / pieces / unit * unit;
@@ -746,7 +746,7 @@ bool vary(const T* v, npy_intp outer, npy_intp n, npy_intp inner, npy_intp freed
     return root ? std::sqrt(var) : var;
   };
   if (inner == 1) {
-    const npy_intp pieces = alone ? 1 : std::clamp<npy_intp>(total / (kGrain / 2), 1, std::min<npy_intp>(outer, 3 * threads()));
+    const npy_intp pieces = alone ? 1 : std::min<npy_intp>(outer, evenly(std::clamp<npy_intp>(total / (kGrain / 2), 1, 3 * threads())));
     if (outer < 4 && n >= 2 * kGrain && !alone) {
       for (npy_intp j = 0; j < outer; ++j) {
         const T* line = v + j * n;
@@ -782,7 +782,7 @@ bool vary(const T* v, npy_intp outer, npy_intp n, npy_intp inner, npy_intp freed
     constexpr npy_intp kLeastColumns = 32 / sizeof(T), kMostColumns = 512;
     const npy_intp wide = std::clamp<npy_intp>(alone ? kMostColumns : inner * outer / (3 * threads()) / kLeastColumns * kLeastColumns, kLeastColumns, kMostColumns);
     const npy_intp blocks = (inner + wide - 1) / wide, tasks = outer * blocks;
-    const npy_intp pieces = alone ? 1 : std::clamp<npy_intp>(total / (kGrain / 2), 1, std::min<npy_intp>(tasks, 3 * threads()));
+    const npy_intp pieces = alone ? 1 : std::min<npy_intp>(tasks, evenly(std::clamp<npy_intp>(total / (kGrain / 2), 1, 3 * threads())));
     run(static_cast<int>(pieces), [&](int t) {
       watched(raised, [&] {
         for (npy_intp k = tasks * t / pieces; k < tasks * (t + 1) / pieces; ++k) {
@@ -910,7 +910,7 @@ bool without_gaps(const T* v, npy_intp outer, npy_intp n, npy_intp inner, Gaps w
       watched(raised, [&] { out[j] = finish(sum, count); });
     }
   } else if (inner == 1) {
-    const npy_intp pieces = alone ? 1 : std::clamp<npy_intp>(outer * n / (kGrain / 2), 1, std::min<npy_intp>(outer, 3 * threads()));
+    const npy_intp pieces = alone ? 1 : std::min<npy_intp>(outer, evenly(std::clamp<npy_intp>(outer * n / (kGrain / 2), 1, 3 * threads())));
     run(static_cast<int>(pieces), [&](int t) {
       watched(raised, [&] {
         for (npy_intp j = outer * t / pieces; j < outer * (t + 1) / pieces; ++j) {
@@ -925,7 +925,7 @@ bool without_gaps(const T* v, npy_intp outer, npy_intp n, npy_intp inner, Gaps w
   } else {
     constexpr npy_intp kColumns = 256;
     const npy_intp blocks = (inner + kColumns - 1) / kColumns, tasks = outer * blocks;
-    const npy_intp pieces = alone ? 1 : std::clamp<npy_intp>(outer * n * inner / (kGrain / 2), 1, std::min<npy_intp>(tasks, 3 * threads()));
+    const npy_intp pieces = alone ? 1 : std::min<npy_intp>(tasks, evenly(std::clamp<npy_intp>(outer * n * inner / (kGrain / 2), 1, 3 * threads())));
     run(static_cast<int>(pieces), [&](int t) {
       watched(raised, [&] {
         for (npy_intp k = tasks * t / pieces; k < tasks * (t + 1) / pieces; ++k) {

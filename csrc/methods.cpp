@@ -41,7 +41,7 @@ npy_intp g_taken = 0;
 
 npy_intp share(npy_intp bytes, npy_intp each) {
   if (threads() < 2 || is_inline()) return 1;
-  return std::clamp<npy_intp>(bytes / each, 1, 3 * threads());
+  return evenly(std::clamp<npy_intp>(bytes / each, 1, 3 * threads()));
 }
 
 // Arguments by name or place into `to`; false if one does not belong.
@@ -132,11 +132,78 @@ Convert conversion(int from, int to) {
   }
 }
 
+// The unit of a time type: 'D', 'M' or 'Y' for one of these, 0 for all else.
+char calendar_unit(PyArray_Descr* d) {
+  if (d->type_num != NPY_DATETIME || PyDataType_ISBYTESWAPPED(d) || PyDataType_METADATA(d)) return 0;
+  const auto* own = reinterpret_cast<const PyArray_DatetimeDTypeMetaData*>(PyDataType_C_METADATA(d));
+  if (!own || own->meta.num != 1) return 0;
+  return own->meta.base == NPY_FR_D ? 'D' : own->meta.base == NPY_FR_M ? 'M' : own->meta.base == NPY_FR_Y ? 'Y' : 0;
+}
+
+// Days since 1970 as months or years since then; false for days too far off.
+//
+// The year is taken to begin in March, so that the day that comes and goes is
+// its last one. From day 0 of such a calendar, 400 years are 146097 days, four
+// years of a century 1461, and five months 153. Days often come in order: those
+// that share a month (or most of a year) with the one before take its number.
+bool from_days(const npy_int64* in, npy_int64* out, npy_intp n, bool years) {
+  constexpr npy_int64 kFar = 1'000'000'000, kAges = 10000, kStart = 719468 + kAges * 146097;  // 1970-01-01, some ages after the year 0
+  npy_int64 from = 0, value = 0;
+  std::uint64_t length = 0;
+  for (npy_intp i = 0; i < n; ++i) {
+    const npy_int64 day = in[i];
+    if (static_cast<std::uint64_t>(day) - static_cast<std::uint64_t>(from) >= length) {
+      if (day == NPY_DATETIME_NAT) {
+        out[i] = day;
+        continue;
+      }
+      if (day < -kFar || day > kFar) return false;
+      const npy_int64 quarters = 4 * (day + kStart) + 3, century = quarters / 146097;
+      const npy_int64 left = quarters % 146097 / 4 * 4 + 3, year = 100 * century + left / 1461, in_year = left % 1461 / 4;
+      const npy_int64 month = (5 * in_year + 2) / 153;  // 0 is March
+      const npy_int64 civil = year + (month >= 10) - 1970 - 400 * kAges;
+      if (years) {
+        value = civil;
+        from = day - in_year + (month >= 10 ? 306 : 0);
+        length = month >= 10 ? 59 : 306;
+      } else {
+        value = 12 * civil + (month + 2) % 12;
+        from = day - in_year + (153 * month + 2) / 5;
+        length = 28;
+      }
+      if (day - from >= static_cast<npy_int64>(length)) length = 0;
+    }
+    out[i] = value;
+  }
+  return true;
+}
+
+PyObject* calendar(PyArrayObject* a, PyArray_Descr* to, char unit) {
+  const npy_intp n = PyArray_SIZE(a), pieces = share(16 * n, 1 << 18);
+  Py_INCREF(to);
+  PyObject* made = PyArray_NewLikeArray(a, NPY_KEEPORDER, to, 0);
+  if (!made) return nullptr;
+  const auto* in = static_cast<const npy_int64*>(PyArray_DATA(a));
+  auto* out = static_cast<npy_int64*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(made)));
+  std::atomic<bool> good{true};
+  Py_BEGIN_ALLOW_THREADS
+  run(static_cast<int>(pieces), [&](int t) {
+    const npy_intp lo = n * t / pieces;
+    if (!from_days(in + lo, out + lo, n * (t + 1) / pieces - lo, unit == 'Y')) good = false;
+  });
+  Py_END_ALLOW_THREADS
+  if (!good) return Py_DECREF(made), nullptr;
+  ++g_taken;
+  return made;
+}
+
 // `a` in another type, in its own order; nullptr for what is numpy's to do.
 PyObject* converted(PyArrayObject* a, PyArray_Descr* to) {
   if (!(PyArray_IS_C_CONTIGUOUS(a) || PyArray_IS_F_CONTIGUOUS(a)) || !PyArray_ISALIGNED(a) || !PyArray_ISNOTSWAPPED(a) || PyDataType_ISBYTESWAPPED(to))
     return nullptr;
   const int from_type = PyArray_TYPE(a), to_type = to->type_num;
+  if (from_type == NPY_DATETIME && calendar_unit(PyArray_DESCR(a)) == 'D')
+    if (const char unit = calendar_unit(to); unit == 'M' || unit == 'Y') return calendar(a, to, unit);
   const Convert job = conversion(from_type, to_type);
   if (!job || !conversion(to_type, from_type)) return nullptr;
   const npy_intp n = PyArray_SIZE(a), in_size = PyArray_ITEMSIZE(a), out_size = PyDataType_ELSIZE(to);

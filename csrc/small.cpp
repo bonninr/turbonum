@@ -183,8 +183,10 @@ PyObject* solve(PyObject* const* args, Py_ssize_t count, PyObject* names) {
 }
 
 // One line of numbers without gaps, as a view; or the array itself.
+// All items in a row without gaps: the library sums them in another order where
+// they lie apart.
 PyObject* one_line(PyArrayObject* a) {
-  if (PyArray_NDIM(a) == 1) return Py_NewRef(object_of(a));
+  if (PyArray_NDIM(a) == 1) return PyArray_IS_C_CONTIGUOUS(a) ? Py_NewRef(object_of(a)) : PyArray_NewCopy(a, NPY_CORDER);
   npy_intp n = PyArray_SIZE(a);
   PyArray_Dims shape{&n, 1};
   return PyArray_Newshape(a, &shape, NPY_ANYORDER);
@@ -198,7 +200,7 @@ PyObject* norm(PyObject* const* args, Py_ssize_t count, PyObject* names) {
     if (PyTuple_GET_SIZE(names) != 1 || PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(names, 0), "axis") != 0 || !PyLong_CheckExact(args[1])) return nullptr;
     return root_of_squares(a, args[1]);
   }
-  if (PyArray_SIZE(a) > 4096 || !(PyArray_IS_C_CONTIGUOUS(a) || PyArray_IS_F_CONTIGUOUS(a) || PyArray_NDIM(a) == 1)) return nullptr;
+  if (PyArray_SIZE(a) > 4096 || !(PyArray_IS_C_CONTIGUOUS(a) || PyArray_IS_F_CONTIGUOUS(a) || (PyArray_NDIM(a) == 1 && PyArray_STRIDE(a, 0) > 0))) return nullptr;
   PyObject* line = one_line(a);
   if (!line) return nullptr;
   if (PyArray_DIM(reinterpret_cast<PyArrayObject*>(line), 0) != PyArray_SIZE(a)) return Py_DECREF(line), nullptr;
@@ -213,11 +215,18 @@ PyObject* norm(PyObject* const* args, Py_ssize_t count, PyObject* names) {
   return made;
 }
 
-// np.dot(v, w) of two vectors: numpy and np.matmul call the same function.
+// np.dot(v, w) of two vectors: the same function as in np.matmul, but for items
+// in an order that np.dot turns into copies first.
 PyObject* dot(PyObject* const* args, Py_ssize_t count, PyObject* names) {
   if (count != 2 || names) return nullptr;
   PyArrayObject *a = array_of(args[0]), *b = array_of(args[1]);
-  return a && b && PyArray_NDIM(a) == 1 && PyArray_NDIM(b) == 1 ? little_product(args[0], args[1]) : nullptr;
+  if (!a || !b) return nullptr;
+  for (PyArrayObject* v : {a, b})
+    if (PyArray_NDIM(v) != 1 || PyArray_STRIDE(v, 0) <= 0 || PyArray_STRIDE(v, 0) % PyArray_ITEMSIZE(v) != 0) return nullptr;
+  clear_flags();
+  PyObject* made = quiet_product(args[0], args[1]);
+  if (made && std::fetestexcept(kFlags)) return std::feclearexcept(FE_ALL_EXCEPT), Py_DECREF(made), nullptr;
+  return made;
 }
 
 // np.median(v) for one short line.

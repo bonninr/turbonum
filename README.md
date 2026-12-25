@@ -22,14 +22,17 @@ In a chain of operations, on Python 3.13:
 - **Element-wise functions**: `exp`, `log`, `sin`, `tanh`, `power`, `arctan2`, `floor_divide`, `sqrt` and others (`turbonum.UFUNCS`), operators such as `a + b` included.
 - **Long arrays**: `np.sort`, `np.argsort`, `np.unique`, `np.isin`, `np.median`, `np.nanmedian`, `np.percentile`, `np.quantile`, `np.nonzero`, `np.where`, `np.bincount` and integer `np.cumsum`, on kernels of their own for 32-bit and 64-bit numbers.
 - **Chains of operations** (Python 3.13): in `(a - b) * c + d` each result that goes straight into the next operation is held back, and the chain runs in one pass, in blocks that fit the first cache.
-- **Reductions**: `sum`, `mean`, `prod`, `min`, `max`, `any` and `all` over any axes, `argmin`, `argmax`, `cumsum` and the running versions of sums, products and extremes.
-- **Selections**: `a[mask]`, `a[places]`, `a[mask] = value`, slice assignment.
-- **Copies**: `copy`, `astype`, `np.concatenate`, `np.roll`, `np.copyto`.
-- **Products**: whole numbers and booleans in `@`, `np.matmul` and `np.dot`; stacks of matrices times vectors; `np.convolve` and `np.correlate`.
+- **Reductions**: `sum`, `mean`, `prod`, `min`, `max`, `any` and `all` over any axes, `std`, `var`, `argmin`, `argmax`, `cumsum`, the running versions of sums, products and extremes, and `nansum`, `nanmean`, `nanstd`, `nanvar`.
+- **Selections**: `a[mask]`, `a[places]`, `a[rows, columns]`, `a[mask] = value`, slice assignment, `np.where`, `np.take_along_axis`, `np.put_along_axis`, `np.add.at`, and operations with `out=` and `where=`.
+- **Copies**: `copy`, `astype`, `np.concatenate`, `np.dstack`, `np.roll`, `np.copyto`, `np.nan_to_num`.
+- **Products**: whole numbers and booleans in `@`, `np.matmul` and `np.dot`; stacks of matrices times vectors; `np.einsum`, `np.add.outer`, `np.convolve` and `np.correlate`.
+- **Fourier transforms** of many lines: `np.fft.fft`, `rfft` and their inverses.
+- **Text**: `np.loadtxt` and `np.savetxt` of numbers, and `np.unique` of short texts.
+- **Many small calls**: operators, `@`, reductions, indexing, `np.roll`, `np.eye`, `np.linalg.inv`, `solve` and `norm`, and random numbers for a few items at a time, by a shorter way to the same loops.
 - **Random numbers**: `random`, `uniform`, `normal`, `standard_normal`, `integers` and `exponential` of `numpy.random.default_rng()` and of the older functions, with the same sequence and the same state after it.
-- **Counts**: `np.histogram`, `np.lexsort`.
+- **Counts**: `np.histogram`, `np.digitize`, `np.lexsort`.
 - **Large new arrays**: up to 256 MB of freed arrays stay with the process, so that the next ones need no fresh pages; `turbonum.install(keep=0)` turns this off.
-- **Rows of a matrix**: `np.median`, `np.percentile`, `np.quantile`, `np.sort` and `np.argsort` along the last axis.
+- **Rows of a matrix**: `np.median`, `np.percentile`, `np.quantile`, `np.sort` and `np.argsort` along the last axis; the last two along the first one as well.
 - **Lookups**: `np.interp` and `np.searchsorted`.
 - **Short arrays**: `np.sort` of 64-bit numbers and the math functions with kernels of their own (`exp`, `log`, `sin`, `cos`, `arctan`, `power`, `arctan2`, `fmod`, `remainder`, `floor_divide`), from a few items on, on processors with AVX2.
 

@@ -272,12 +272,21 @@ PyObject* little_product(PyObject* one, PyObject* two) {
 
 namespace {
 
+// Whether the product is one that the library of numpy gives to its threads.
+bool shares_work(PyObject* const* args, Py_ssize_t count) {
+  if (count < 2 || !PyArray_CheckExact(args[0]) || !PyArray_CheckExact(args[1])) return false;
+  auto *a = reinterpret_cast<PyArrayObject*>(args[0]), *b = reinterpret_cast<PyArrayObject*>(args[1]);
+  const int type = PyArray_TYPE(a), ndim = PyArray_NDIM(b);
+  return type == PyArray_TYPE(b) && (PyTypeNum_ISFLOAT(type) || PyTypeNum_ISCOMPLEX(type)) && ndim > 0 && PyArray_SIZE(a) * (ndim > 1 ? PyArray_DIM(b, ndim - 1) : 1) >= 1 << 16;
+}
+
 PyObject* matmul_call(PyObject* self, PyObject* const* args, std::size_t flags, PyObject* names) {
   if (waiting() && !settle_all()) return nullptr;
   if (PyVectorcall_NARGS(flags) == 2 && !names) {
     PyObject* made = little_product(args[0], args[1]);
     if (made || PyErr_Occurred()) return made;
   }
+  if (shares_work(args, PyVectorcall_NARGS(flags))) rest();
   return g_matmul(self, args, flags, names);
 }
 

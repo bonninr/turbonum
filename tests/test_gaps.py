@@ -199,7 +199,7 @@ def test_parts_filled(dtype):
 @pytest.mark.parametrize("dtype", ["f4", "f8", "i8", "c16", "?"])
 def test_where_and_out(dtype):
     r = np.random.default_rng(6)
-    for shape in ((400,), (300, 40), (90, 80, 2), (70, 1, 60), (400_000,), (700, 600), (5, 3)):
+    for shape in ((400,), (300, 40), (90, 80, 2), (70, 1, 60), (400_000,), (700, 600), (5, 3), (300, 90, 3), (3, 900, 2)):
         x, y = ((r.normal(size=shape) * 5).round().astype(dtype) for _ in range(2))
         mask = r.random(shape) < 0.5
         masks = [mask, mask[..., :1], mask[:1], np.zeros(shape, bool), np.ones(shape, bool), mask.astype("i8"), True, mask.tolist() if mask.size < 1000 else True]

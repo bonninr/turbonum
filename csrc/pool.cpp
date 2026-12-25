@@ -97,6 +97,7 @@ class Seats {
   // of fewer than it sees.
   int allowed() const { return allowed_; }
   int cores() const { return cores_; }
+  int caches() const { return caches_; }  // 1 if they are not all alike
 
   // That of the processor this thread runs on, or the one with this number
   // where the system does not tell.
@@ -135,11 +136,14 @@ class Seats {
     if (row.empty()) return;
     count_ = static_cast<int>(row.size());
     allowed_ = std::min(allowed_, count_);
-    int at = 0, seconds = 0;
+    int at = 0, seconds = 0, groups = 0;
+    bool alike = true;
     for (auto it = row.begin(); it != row.end();) {
       const int first = at;
       auto end = it;
       for (; end != row.end() && end->first.first == it->first.first; ++end) ++at;
+      ++groups;
+      alike = alike && (at - first) * groups == at;
       for (int k = first, core = -1; it != end; ++it, ++k) {
         const bool second = it->first.second.first == core;
         core = it->first.second.first;
@@ -148,10 +152,11 @@ class Seats {
       }
     }
     cores_ = count_ - seconds;
+    if (alike && allowed_ == count_) caches_ = groups;
 #endif
   }
 
-  int count_ = 1, allowed_ = 1, cores_ = 1;
+  int count_ = 1, allowed_ = 1, cores_ = 1, caches_ = 1;
   std::vector<Seat> of_cpu_;
 };
 
@@ -284,6 +289,8 @@ class Pool {
     return true;
   }
 
+  void rest() { linger_.store(false, std::memory_order_relaxed); }
+
  private:
   using Clock = std::chrono::steady_clock;
   static constexpr int kSpins = 2000, kGiveWay = 60, kMostThreads = 1024;
@@ -354,7 +361,7 @@ class Pool {
         seen = now;
       }
       relax();
-      if (k % 32 == 0 && Clock::now() > until) return false;
+      if (!linger_.load(std::memory_order_relaxed) || (k % 32 == 0 && Clock::now() > until)) return false;
     }
   }
 
@@ -397,6 +404,13 @@ int threads() {
   return Seats::instance().allowed();
 }
 
+std::int64_t evenly(std::int64_t pieces) {
+  const Seats& seats = Seats::instance();
+  const std::int64_t caches = threads() == seats.count() ? seats.caches() : 1;
+  if (caches < 2 || pieces < 2) return pieces;
+  return std::max(caches, (pieces + caches / 2) / caches * caches);
+}
+
 void set_threads(int n) { g_override = std::max(0, n); }
 
 void set_inline(bool on) { t_inline = on; }
@@ -408,5 +422,7 @@ void run(int tasks, const std::function<void(int)>& job) { Pool::instance().run(
 bool try_run(int tasks, const std::function<void(int)>& job) {
   return Pool::instance().run(tasks, threads(), job, false);
 }
+
+void rest() { Pool::instance().rest(); }
 
 }  // namespace turbo

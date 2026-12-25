@@ -432,7 +432,7 @@ bool evaluate(const Tree& tree, PyArrayObject* result) {
   apart(plan.out[static_cast<std::size_t>(plan.axes - 1)], tree.nodes.back().size);
   const npy_intp unit = plan.rows || plan.lines() >= 4 * threads() ? plan.line : 64;
   const npy_intp units = tree.total / unit;
-  npy_intp pieces = threads() < 2 || is_inline() ? 1 : std::clamp<npy_intp>(static_cast<npy_intp>(worth), 1, 3 * threads());
+  npy_intp pieces = threads() < 2 || is_inline() ? 1 : evenly(std::clamp<npy_intp>(static_cast<npy_intp>(worth), 1, 3 * threads()));
   pieces = std::clamp<npy_intp>(pieces, 1, std::max<npy_intp>(units, 1));
   Py_BEGIN_ALLOW_THREADS
   run(static_cast<int>(pieces), [&](int t) {

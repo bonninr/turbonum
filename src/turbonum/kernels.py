@@ -191,10 +191,12 @@ def where(original, condition, *choices):
         return nonzero(original, condition)
     if len(choices) != 2 or not _solid(condition) or condition.dtype.num != _BOOL or _core.threads() < 2 or split.in_worker():
         return None
-    dtype = None
+    shape = next((v.shape for v in choices if type(v) is np.ndarray), condition.shape)
+    if shape[len(shape) - condition.ndim :] != condition.shape:
+        return None
     for v in choices:
         if type(v) is np.ndarray:
-            if v.shape != condition.shape or v.dtype.kind not in "biufc" or v.dtype.metadata is not None:
+            if v.shape != shape or v.dtype.kind not in "biufc" or v.dtype.metadata is not None:
                 return None
         elif type(v) not in (int, float, bool):
             return None

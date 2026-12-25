@@ -22,7 +22,7 @@ constexpr i64 kGrain = 1 << 15;  // fewest elements worth a thread
 inline int tasks_for(i64 n) { return static_cast<int>(std::clamp<i64>(n / kGrain, 1, threads())); }
 
 // Pieces for whichever thread is free: one that shares its core takes fewer.
-inline int pieces_for(i64 n) { return threads() < 2 ? 1 : static_cast<int>(std::clamp<i64>(n / (kGrain / 2), 1, 4 * threads())); }
+inline int pieces_for(i64 n) { return threads() < 2 ? 1 : static_cast<int>(evenly(std::clamp<i64>(n / (kGrain / 2), 1, 4 * threads()))); }
 
 // run() for jobs that take memory: an exception must not leave a pool thread.
 template <class F>

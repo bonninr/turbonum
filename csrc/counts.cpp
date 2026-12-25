@@ -47,7 +47,7 @@ bool with_number(const py::array& a, const F& f) {
 }
 
 npy_intp share(npy_intp n, npy_intp grain) {
-  return threads() < 2 || is_inline() ? 1 : std::clamp<npy_intp>(n / grain, 1, 2 * threads());
+  return threads() < 2 || is_inline() ? 1 : evenly(std::clamp<npy_intp>(n / grain, 1, 2 * threads()));
 }
 
 py::array counts_array(npy_intp n) {
@@ -75,22 +75,30 @@ void histogram(const In* a, npy_intp n, T first, T extent, const T* edges, npy_i
   const T many = static_cast<T>(bins), last = edges[bins];
   count_by_threads(n, bins, 1 << 14, total, [&](npy_intp lo, npy_intp hi, npy_intp* counts) {
     constexpr npy_intp kBlock = 512;
-    T v[kBlock], place[kBlock];
+    T v[kBlock];
+    std::int32_t place[kBlock];
+    // Two tables, taken in turns: a count waits for the one before it if both
+    // are for one bin. Their place 0 is for what lies outside.
+    std::vector<npy_intp> tables(static_cast<std::size_t>(2 * (bins + 1)), 0);
+    npy_intp* const two[2] = {tables.data(), tables.data() + bins + 1};
     for (npy_intp at = lo; at < hi; at += kBlock) {
       const npy_intp some = std::min(kBlock, hi - at);
       for (npy_intp i = 0; i < some; ++i) {
         v[i] = static_cast<T>(a[at + i]);
-        place[i] = (v[i] - first) / extent * many;
+        const T p = (v[i] - first) / extent * many;
+        place[i] = static_cast<std::int32_t>((v[i] >= first) & (v[i] <= last) ? p : T(-1));
       }
       for (npy_intp i = 0; i < some; ++i) {
-        if (!(v[i] >= first && v[i] <= last)) continue;
-        auto k = static_cast<npy_intp>(place[i]);
+        npy_intp k = place[i];
+        const bool in = k >= 0;
+        k = in ? k : 0;
         k -= k == bins;
-        k -= v[i] < edges[k];
-        k += v[i] >= edges[k + 1] && k != bins - 1;
-        ++counts[k];
+        k -= v[i] < edges[k] && k > 0;
+        k += (v[i] >= edges[k + 1]) & (k != bins - 1);
+        ++two[i & 1][in ? k + 1 : 0];
       }
     }
+    for (npy_intp k = 0; k < bins; ++k) counts[k] += two[0][k + 1] + two[1][k + 1];
   });
 }
 

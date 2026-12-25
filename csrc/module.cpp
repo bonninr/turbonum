@@ -163,7 +163,7 @@ void run_loop(const Loop& f, char** args, const npy_intp* dims, const npy_intp* 
   const npy_intp n = dims[0], grain = f.grain.load(std::memory_order_relaxed);
   const npy_intp worth = n - grain < grain ? 1 : n / grain;
   // More pieces than threads: a thread that shares its core takes fewer.
-  const npy_intp tasks = worth < 2 || turbo::threads() < 2 ? 1 : std::min<npy_intp>(worth, 4 * turbo::threads());
+  const npy_intp tasks = worth < 2 || turbo::threads() < 2 ? 1 : turbo::evenly(std::min<npy_intp>(worth, 4 * turbo::threads()));
   // numpy lets go of the GIL for long loops; a loop may want it to warn, so
   // waiting here with the GIL held could block for ever.
   if (tasks < 2 || PyGILState_Check() || !independent(f, args, n, steps)) {

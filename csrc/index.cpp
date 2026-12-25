@@ -62,7 +62,7 @@ bool simple(PyArrayObject* a) {  // items that are nothing but their bytes
 
 npy_intp share(npy_intp items, npy_intp bytes) {
   if (threads() < 2 || is_inline()) return 1;
-  return std::clamp<npy_intp>(std::max(items / kGrain, bytes / kBytes), 1, 3 * threads());
+  return evenly(std::clamp<npy_intp>(std::max(items / kGrain, bytes / kBytes), 1, 3 * threads()));
 }
 
 npy_intp count_true(const std::uint8_t* m, npy_intp n) {
@@ -132,7 +132,7 @@ PyObject* get_mask(PyArrayObject* a, PyArrayObject* mask) {
   if (row == 0) return nullptr;
   const auto* m = static_cast<const std::uint8_t*>(PyArray_DATA(mask));
   const char* from = PyArray_BYTES(a);
-  const npy_intp pieces = share(n, n * row / 2);
+  const npy_intp pieces = share(n / 4, n * row / 2);  // eight at a time are looked at
   std::vector<npy_intp> at(static_cast<std::size_t>(pieces) + 1, 0);
   const auto start = [&](npy_intp t) { return n * t / pieces; };
   Py_BEGIN_ALLOW_THREADS
@@ -296,7 +296,7 @@ PyObject* get_pairs(PyArrayObject* a, PyObject* key) {
   if (n < kLeast) {
     part(0, n);
   } else {
-    const npy_intp pieces = share(2 * n, n * size);
+    const npy_intp pieces = share(2 * n, n * 64);
     Py_BEGIN_ALLOW_THREADS
     run(static_cast<int>(pieces), [&](int t) { part(n * t / pieces, n * (t + 1) / pieces); });
     Py_END_ALLOW_THREADS
@@ -322,16 +322,37 @@ int set_pairs(PyArrayObject* a, PyObject* key, PyObject* value) {
   if (touches(v)) return 0;
   for (Py_ssize_t k = 0; k < PyTuple_GET_SIZE(key); ++k)
     if (touches(reinterpret_cast<PyArrayObject*>(PyTuple_GET_ITEM(key, k)))) return 0;
-  // Numpy checks all places before it writes.
-  if (!each_place(a, key, 0, n, [](npy_intp, npy_intp, const npy_intp*) {})) return 0;
+  // Along an index that only grows, as np.arange, no place comes twice: then
+  // threads may share the work.
+  bool grows = false;
+  if (n >= kLeast)
+    for (Py_ssize_t k = 0; k < PyTuple_GET_SIZE(key) && !grows; ++k) {
+      const auto* p = static_cast<const npy_intp*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(PyTuple_GET_ITEM(key, k))));
+      if (p[0] < 0 || p[n - 1] - p[0] < n - 1) continue;
+      npy_intp bad = 0;
+      for (npy_intp i = 1; i < n; ++i) bad |= p[i] <= p[i - 1];
+      grows = !bad;
+    }
+  const npy_intp pieces = grows ? share(2 * n, n * 64) : 1;
   char* to = PyArray_BYTES(a);
   const char* from = PyArray_BYTES(v);
-  return by_size(PyArray_ITEMSIZE(a), [&](auto kind) {
+  std::atomic<bool> good{true};
+  const int done = by_size(PyArray_ITEMSIZE(a), [&](auto kind) {
     using T = decltype(kind);
-    each_place(a, key, 0, n, [&](npy_intp at, npy_intp some, const npy_intp* places) {
-      for (npy_intp i = 0; i < some; ++i) std::memcpy(to + places[i], from + (at + i) * static_cast<npy_intp>(sizeof(T)), sizeof(T));
+    PyThreadState* const thread = pieces > 1 ? PyEval_SaveThread() : nullptr;
+    // Numpy checks all places before it writes.
+    run(static_cast<int>(pieces), [&](int t) {
+      if (!each_place(a, key, n * t / pieces, n * (t + 1) / pieces, [](npy_intp, npy_intp, const npy_intp*) {})) good = false;
     });
+    if (good)
+      run(static_cast<int>(pieces), [&](int t) {
+        each_place(a, key, n * t / pieces, n * (t + 1) / pieces, [&](npy_intp at, npy_intp some, const npy_intp* places) {
+          for (npy_intp i = 0; i < some; ++i) std::memcpy(to + places[i], from + (at + i) * static_cast<npy_intp>(sizeof(T)), sizeof(T));
+        });
+      });
+    if (thread) PyEval_RestoreThread(thread);
   });
+  return done && good;
 }
 
 template <class T>
@@ -376,7 +397,7 @@ int set_mask(PyArrayObject* a, PyArrayObject* mask, PyObject* value) {
     char* to = PyArray_BYTES(a);
     const auto* m = static_cast<const std::uint8_t*>(PyArray_DATA(mask));
     const char* v = PyArray_BYTES(one);
-    const npy_intp pieces = share(n, n * size / 2);
+    const npy_intp pieces = share(n / 4, n * size / 2);
     Py_BEGIN_ALLOW_THREADS
     done = by_size(size, [&](auto kind) {
       run(static_cast<int>(pieces), [&](int t) {

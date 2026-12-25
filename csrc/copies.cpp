@@ -46,7 +46,7 @@ bool plain(PyArrayObject* a) {
 }
 
 npy_intp pieces_of(npy_intp bytes) {
-  return threads() < 2 || is_inline() ? 1 : std::clamp<npy_intp>(bytes >> 18, 1, 2 * threads());
+  return threads() < 2 || is_inline() ? 1 : evenly(std::clamp<npy_intp>(bytes >> 18, 1, 2 * threads()));
 }
 
 // Two arrays of one shape, neighbouring axes joined where both walk on.
@@ -269,16 +269,20 @@ py::object concatenate(const py::sequence& arrays, int axis) {
   return out;
 }
 
-// pick ? x : y, where x and y are arrays without gaps or one item each.
+// pick ? x : y, where x and y are arrays without gaps or one item each. The
+// arrays may have axes before those of `pick`, which is then used again and again.
 py::object choose_any(const py::array& pick, const py::array& x, const py::array& y) {
   auto *p = reinterpret_cast<PyArrayObject*>(pick.ptr()), *a = reinterpret_cast<PyArrayObject*>(x.ptr()), *b = reinterpret_cast<PyArrayObject*>(y.ptr());
-  const npy_intp n = PyArray_SIZE(p), size = PyArray_ITEMSIZE(a);
+  PyArrayObject* shape = PyArray_NDIM(a) ? a : PyArray_NDIM(b) ? b : p;
+  const npy_intp n = PyArray_SIZE(shape), size = PyArray_ITEMSIZE(a), period = PyArray_SIZE(p);
+  const int before = PyArray_NDIM(shape) - PyArray_NDIM(p);
+  if (before < 0 || !PyArray_CompareLists(PyArray_DIMS(shape) + before, PyArray_DIMS(p), PyArray_NDIM(p)) || period == 0) return py::none();
   if (PyArray_TYPE(p) != NPY_BOOL || PyArray_TYPE(a) != PyArray_TYPE(b) || !plain(a) || !PyArray_IS_C_CONTIGUOUS(p)) return py::none();
   for (PyArrayObject* v : {a, b})
     if (!PyArray_ISALIGNED(v) || !PyArray_ISNOTSWAPPED(v) || !PyArray_IS_C_CONTIGUOUS(v) ||
-        (PyArray_NDIM(v) && (PyArray_NDIM(v) != PyArray_NDIM(p) || !PyArray_CompareLists(PyArray_DIMS(v), PyArray_DIMS(p), PyArray_NDIM(p)))))
+        (PyArray_NDIM(v) && (PyArray_NDIM(v) != PyArray_NDIM(shape) || !PyArray_CompareLists(PyArray_DIMS(v), PyArray_DIMS(shape), PyArray_NDIM(v)))))
       return py::none();
-  PyObject* made = PyArray_SimpleNew(PyArray_NDIM(p), PyArray_DIMS(p), PyArray_TYPE(a));
+  PyObject* made = PyArray_SimpleNew(PyArray_NDIM(shape), PyArray_DIMS(shape), PyArray_TYPE(a));
   if (!made) throw py::error_already_set();
   py::object out = py::reinterpret_steal<py::object>(made);
   char* to = PyArray_BYTES(reinterpret_cast<PyArrayObject*>(made));
@@ -295,24 +299,26 @@ py::object choose_any(const py::array& pick, const py::array& x, const py::array
       const T *s = reinterpret_cast<const T*>(PyArray_BYTES(a)), *u = reinterpret_cast<const T*>(PyArray_BYTES(b));
       run(static_cast<int>(pieces), [&](int t) {
         write_blocks(reinterpret_cast<T*>(to), n * t / pieces, n * (t + 1) / pieces, past, [&](T* o, std::int64_t i, std::int64_t end) {
-          const std::int64_t many = end - i;
-          const std::uint8_t* q = m + i;
-          if (one_a && one_b) {
-            const T v = *s, w = *u;
-            for (std::int64_t k = 0; k < many; ++k) o[k] = q[k] ? v : w;
-          } else if (one_a) {
-            const T v = *s;
-            const T* w = u + i;
-            for (std::int64_t k = 0; k < many; ++k) o[k] = q[k] ? v : w[k];
-          } else if (one_b) {
-            const T w = *u;
-            const T* v = s + i;
-            for (std::int64_t k = 0; k < many; ++k) o[k] = q[k] ? v[k] : w;
-          } else {
-            const T *v = s + i, *w = u + i;
-            for (std::int64_t k = 0; k < many; ++k) {
-              const T c = v[k], d = w[k];
-              o[k] = q[k] ? c : d;
+          for (std::int64_t many; i < end; i += many, o += many) {
+            many = std::min<std::int64_t>(end - i, period - i % period);
+            const std::uint8_t* q = m + i % period;
+            if (one_a && one_b) {
+              const T v = *s, w = *u;
+              for (std::int64_t k = 0; k < many; ++k) o[k] = q[k] ? v : w;
+            } else if (one_a) {
+              const T v = *s;
+              const T* w = u + i;
+              for (std::int64_t k = 0; k < many; ++k) o[k] = q[k] ? v : w[k];
+            } else if (one_b) {
+              const T w = *u;
+              const T* v = s + i;
+              for (std::int64_t k = 0; k < many; ++k) o[k] = q[k] ? v[k] : w;
+            } else {
+              const T *v = s + i, *w = u + i;
+              for (std::int64_t k = 0; k < many; ++k) {
+                const T c = v[k], d = w[k];
+                o[k] = q[k] ? c : d;
+              }
             }
           }
         });
@@ -359,7 +365,8 @@ bool copy_all(PyArrayObject* to, PyArrayObject* from) {
 // The same for an array whose items lie apart.
 bool fill_apart(PyArrayObject* to, const char* item) {
   const Walk w(to, to);
-  const npy_intp pieces = pieces_of(traffic(w));
+  // Nothing waits for these writes: they take half a nanosecond each.
+  const npy_intp pieces = pieces_of(std::max(w.total * w.size, w.total * 4));
   if (pieces < 2 || !plain(to) || !PyArray_ISBEHAVED(to)) return false;
   bool known;
   Py_BEGIN_ALLOW_THREADS
