@@ -23,4 +23,10 @@ namespace sse4_product {
 Kernels kernels();
 }
 
+#ifdef Py_PYTHON_H
+// one @ two for small matrices and vectors; nullptr without an error for others.
+PyObject* little_product(PyObject* one, PyObject* two);
+PyObject* quiet_product(PyObject* one, PyObject* two);  // leaves the flags for the caller
+#endif
+
 }  // namespace turbo

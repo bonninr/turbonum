@@ -15,7 +15,7 @@ endif()
 find_package(pybind11 CONFIG REQUIRED)
 
 pybind11_add_module(_core csrc/module.cpp csrc/pool.cpp csrc/kernels.cpp csrc/order.cpp csrc/lookup.cpp csrc/memory.cpp
-                    csrc/routed.cpp csrc/whole.cpp csrc/reduce.cpp csrc/index.cpp csrc/methods.cpp csrc/counts.cpp csrc/chain.cpp csrc/ahead.cpp csrc/random.cpp csrc/copies.cpp csrc/product.cpp csrc/search.cpp csrc/vector.cpp csrc/math.cpp csrc/loops.cpp csrc/loops_basic.cpp)
+                    csrc/routed.cpp csrc/whole.cpp csrc/reduce.cpp csrc/index.cpp csrc/methods.cpp csrc/counts.cpp csrc/chain.cpp csrc/ahead.cpp csrc/random.cpp csrc/copies.cpp csrc/product.cpp csrc/small.cpp csrc/search.cpp csrc/vector.cpp csrc/math.cpp csrc/loops.cpp csrc/loops_basic.cpp)
 target_link_libraries(_core PRIVATE Python::NumPy)
 target_compile_definitions(_core PRIVATE NPY_NO_DEPRECATED_API=NPY_2_0_API_VERSION NPY_TARGET_VERSION=NPY_2_0_API_VERSION)
 if(MSVC)

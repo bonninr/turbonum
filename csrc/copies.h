@@ -11,4 +11,8 @@ bool copy_all(PyArrayObject* to, PyArrayObject* from);
 // Writes one item, already in the type of the array, to all places.
 bool fill_all(PyArrayObject* to, const char* item);
 
+// numpy.roll(a, by, at) for `count` shifts and axes, or for one shift of the
+// array as one line without `at`. nullptr without an error for what is numpy's to do.
+PyObject* rolled(PyArrayObject* a, const npy_intp* by, const int* at, int count);
+
 }  // namespace turbo

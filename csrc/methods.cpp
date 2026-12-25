@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "chain.h"
+#include "copies.h"
 #include "loop.h"
 #include "method.h"
 #include "pool.h"
@@ -515,83 +516,121 @@ PyObject* dot(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject*
 
 // ---- roll ----
 
-// A copy of `a` moved along `axes` by `shifts`; None for what is numpy's to do.
-py::object rolled(const py::object& array, const std::vector<npy_intp>& shifts, const std::vector<int>& axes) {
-  auto* a = reinterpret_cast<PyArrayObject*>(array.ptr());
-  if (!PyArray_CheckExact(array.ptr()) || !PyArray_IS_C_CONTIGUOUS(a) || PyDataType_REFCHK(PyArray_DESCR(a)) || shifts.size() != axes.size() ||
-      PyArray_SIZE(a) == 0 || PyArray_NDIM(a) == 0)
-    return py::none();
-  const int ndim = PyArray_NDIM(a);
-  std::vector<npy_intp> by(static_cast<std::size_t>(ndim), 0);
-  int last = 0;
-  for (std::size_t i = 0; i < axes.size(); ++i) {
-    if (axes[i] < 0 || axes[i] >= ndim) return py::none();
-    const npy_intp n = PyArray_DIM(a, axes[i]);
-    npy_intp& s = by[static_cast<std::size_t>(axes[i])];
-    s = ((s + shifts[i] % n) % n + n) % n;
-    last = std::max(last, axes[i]);
+// Part of a line of `n` items, `step` bytes apart, that lies `by` places further on in `out`.
+template <class T>
+void turn_line(const char* in, npy_intp step, npy_intp n, npy_intp by, T* out) {
+  if (step == static_cast<npy_intp>(sizeof(T))) {
+    copy_bytes(out + by, in, static_cast<std::size_t>(n - by) * sizeof(T));
+    copy_bytes(out, in + (n - by) * step, static_cast<std::size_t>(by) * sizeof(T));
+    return;
   }
-  PyArray_Descr* d = PyArray_DESCR(a);
-  Py_INCREF(d);
-  PyObject* made = PyArray_NewFromDescr(&PyArray_Type, d, ndim, PyArray_DIMS(a), nullptr, nullptr, 0, nullptr);
-  if (!made) throw py::error_already_set();
-  const char* in = PyArray_BYTES(a);
-  char* out = PyArray_BYTES(reinterpret_cast<PyArrayObject*>(made));
-  npy_intp rows = 1, item = PyArray_ITEMSIZE(a);
-  for (int i = 0; i < last; ++i) rows *= PyArray_DIM(a, i);
-  for (int i = last + 1; i < ndim; ++i) item *= PyArray_DIM(a, i);
-  const npy_intp line = PyArray_DIM(a, last) * item, head = by[static_cast<std::size_t>(last)] * item, bytes = rows * line;
-  Py_BEGIN_ALLOW_THREADS
-  const npy_intp pieces = share(bytes, 1 << 18);
-  run(static_cast<int>(pieces), [&](int t) {
-    npy_intp at = bytes * t / pieces & ~npy_intp{63};
-    const npy_intp end = t + 1 == pieces ? bytes : bytes * (t + 1) / pieces & ~npy_intp{63};
-    while (at < end) {
-      // The row that this one comes from.
-      const npy_intp row = at / line;
-      npy_intp rest = row, from = 0, step = 1;
-      for (int i = last - 1; i >= 0; --i) {
-        const npy_intp n = PyArray_DIM(a, i), own = rest % n, s = by[static_cast<std::size_t>(i)];
-        from += (own >= s ? own - s : own - s + n) * step;
-        rest /= n;
-        step *= n;
-      }
-      npy_intp here = at - row * line;
-      const npy_intp stop = std::min(line, end - row * line);
-      while (here < stop) {
-        const npy_intp until = here < head ? std::min(head, stop) : stop;
-        copy_bytes(out + row * line + here, in + from * line + (here < head ? here + line - head : here - head), static_cast<std::size_t>(until - here));
-        here = until;
-      }
-      at = row * line + stop;
-    }
-  });
-  Py_END_ALLOW_THREADS
-  ++g_taken;
-  return py::reinterpret_steal<py::object>(made);
+  for (npy_intp i = 0; i < by; ++i) out[i] = *reinterpret_cast<const T*>(in + (n - by + i) * step);
+  for (npy_intp i = by; i < n; ++i) out[i] = *reinterpret_cast<const T*>(in + (i - by) * step);
 }
+struct Word16 {
+  std::uint64_t part[2];
+};
 
 int import_ufuncs() {
   import_umath1(-1);
   return 0;
 }
 
-// ---- methods that take a result which was held back ----
-
-// They go on to functions written in Python. What the operations before them
-// have to report belongs to the line of the program, so it is reported here.
-template <int I>
-PyObject* reduced(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names);
-
-Method g_reduced[] = {{"sum", &reduced<0>}, {"mean", &reduced<1>}, {"max", &reduced<2>}, {"min", &reduced<3>}, {"any", &reduced<4>}, {"all", &reduced<5>}};
-
-template <int I>
-PyObject* reduced(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
-  if (waiting() && !settle_all()) return nullptr;
-  return g_reduced[I].pass_on(self, args, count, names);
-}
-
 }  // namespace
+
+PyObject* rolled(PyArrayObject* a, const npy_intp* shifts, const int* axes, int count) {
+  const int whole = PyArray_NDIM(a), type = PyArray_TYPE(a);
+  if (whole == 0 || whole > 8 || PyArray_SIZE(a) == 0 || PyDataType_REFCHK(PyArray_DESCR(a)) || type >= NPY_NTYPES_LEGACY || type == NPY_VOID || !PyArray_ISALIGNED(a)) return nullptr;
+  const bool dense = PyArray_IS_C_CONTIGUOUS(a);
+  if (!dense) {  // the result lies in memory as `a` does
+    npy_intp after = 1;
+    for (int k = whole; k-- > 0;) {
+      if (PyArray_DIM(a, k) == 1) continue;
+      if (PyArray_STRIDE(a, k) < after) return nullptr;
+      after = PyArray_STRIDE(a, k);
+    }
+    if (!axes && whole > 1) return nullptr;
+  }
+  npy_intp dims[9], steps[9], by[9] = {};
+  int ndim = whole;
+  const npy_intp item = PyArray_ITEMSIZE(a);
+  if (axes) {
+    std::copy_n(PyArray_DIMS(a), whole, dims);
+    std::copy_n(PyArray_STRIDES(a), whole, steps);
+  } else {
+    ndim = 1;
+    dims[0] = PyArray_SIZE(a);
+    steps[0] = dense ? item : PyArray_STRIDE(a, 0);
+  }
+  for (int i = 0; i < count; ++i) {
+    const int k = axes ? axes[i] : 0;
+    by[k] = ((by[k] + shifts[i] % dims[k]) % dims[k] + dims[k]) % dims[k];
+  }
+  // Axes inside the last one that moves are part of its items, if nothing lies between them.
+  npy_intp unit = item;
+  while (ndim > 1 && by[ndim - 1] == 0 && steps[ndim - 1] == unit) unit *= dims[--ndim];
+  if (steps[ndim - 1] == unit) {
+    dims[ndim - 1] *= unit;
+    by[ndim - 1] *= unit;
+    steps[ndim - 1] = unit = 1;
+  }
+  if (!(unit == 1 || unit == 2 || unit == 4 || unit == 8 || unit == 16)) return nullptr;
+  PyArray_Descr* d = PyArray_DESCR(a);
+  Py_INCREF(d);
+  PyObject* made = PyArray_NewFromDescr(&PyArray_Type, d, whole, PyArray_DIMS(a), nullptr, nullptr, 0, nullptr);
+  if (!made) return nullptr;
+  const char* in = PyArray_BYTES(a);
+  char* out = PyArray_BYTES(reinterpret_cast<PyArrayObject*>(made));
+  const npy_intp n = dims[ndim - 1], step = steps[ndim - 1], head = by[ndim - 1], line = n * unit, bytes = PyArray_NBYTES(a), lines = bytes / line;
+  const auto row_of = [&](npy_intp row) {  // where the row of the result comes from
+    npy_intp from = 0;
+    for (int i = ndim - 2; i >= 0; --i) {
+      const npy_intp own = row % dims[i];
+      from += (own >= by[i] ? own - by[i] : own - by[i] + dims[i]) * steps[i];
+      row /= dims[i];
+    }
+    return in + from;
+  };
+  const auto one = [&](npy_intp row) {
+    const char* from = row_of(row);
+    char* to = out + row * line;
+    if (unit == 1) turn_line(from, step, n, head, reinterpret_cast<std::uint8_t*>(to));
+    else if (unit == 2) turn_line(from, step, n, head, reinterpret_cast<std::uint16_t*>(to));
+    else if (unit == 4) turn_line(from, step, n, head, reinterpret_cast<std::uint32_t*>(to));
+    else if (unit == 8) turn_line(from, step, n, head, reinterpret_cast<std::uint64_t*>(to));
+    else turn_line(from, step, n, head, reinterpret_cast<Word16*>(to));
+  };
+  ++g_taken;
+  if (bytes <= 1 << 14) {
+    for (npy_intp row = 0; row < lines; ++row) one(row);
+    return made;
+  }
+  Py_BEGIN_ALLOW_THREADS
+  const npy_intp pieces = share(dense ? bytes : 2 * bytes, 1 << 17);
+  if (lines >= 2 * pieces || unit != 1) {
+    run(static_cast<int>(std::min(pieces, lines)), [&](int t) {
+      const npy_intp all = std::min(pieces, lines);
+      for (npy_intp row = lines * t / all; row < lines * (t + 1) / all; ++row) one(row);
+    });
+  } else {
+    run(static_cast<int>(pieces), [&](int t) {
+      npy_intp at = bytes * t / pieces & ~npy_intp{63};
+      const npy_intp end = t + 1 == pieces ? bytes : bytes * (t + 1) / pieces & ~npy_intp{63};
+      while (at < end) {
+        const npy_intp row = at / line, stop = std::min(line, end - row * line);
+        const char* from = row_of(row);
+        for (npy_intp here = at - row * line; here < stop;) {
+          const npy_intp until = here < head ? std::min(head, stop) : stop;
+          copy_bytes(out + row * line + here, from + (here < head ? here + line - head : here - head), static_cast<std::size_t>(until - here));
+          here = until;
+        }
+        at = row * line + stop;
+      }
+    });
+  }
+  Py_END_ALLOW_THREADS
+  return made;
+}
 
 void add_methods(py::module_& m) {
   if (import_ufuncs() != 0) throw py::error_already_set();
@@ -607,7 +646,6 @@ void add_methods(py::module_& m) {
     g_argmax.take(&PyArray_Type);
     g_dot.take(&PyArray_Type);
     g_accumulate.take(&PyUFunc_Type);
-    for (Method& method : g_reduced) method.take(&PyArray_Type);
   });
   m.def("give_back_methods", [] {
     g_astype.give_back(&PyArray_Type);
@@ -615,9 +653,7 @@ void add_methods(py::module_& m) {
     g_argmax.give_back(&PyArray_Type);
     g_dot.give_back(&PyArray_Type);
     g_accumulate.give_back(&PyUFunc_Type);
-    for (Method& method : g_reduced) method.give_back(&PyArray_Type);
   });
-  m.def("roll", &rolled, py::arg("a"), py::arg("shifts"), py::arg("axes"));
   m.def("methods_taken", [] { return g_taken; });
 }
 

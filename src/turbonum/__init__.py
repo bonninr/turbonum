@@ -53,17 +53,20 @@ _REDUCTIONS = {
 _undo: list = []
 
 
-def _patch(module, name, fast, also=()):
+def _patch(module, name, fast, also=(), quick=""):
     original = getattr(module, name)
-    replacement = functools.wraps(original)(_routed(original, fast))
+    replacement = functools.wraps(original)(_routed(original, fast, quick))
     for place in (module, *also):
         if getattr(place, name, None) is original:
             setattr(place, name, replacement)
             _undo.append(functools.partial(setattr, place, name, original))
 
 
-def _routed(original, fast):
-    """`fast` for the inputs it takes, the original for all others."""
+def _routed(original, fast, quick=""):
+    """`fast` for the inputs it takes, the original for all others. `quick`
+    names a function in C++ that comes before both."""
+    if fast is None:
+        return Routed(original, original, 0, 0, False, quick)
 
     def large(*args, **kwargs):
         try:
@@ -75,8 +78,8 @@ def _routed(original, fast):
         return None if found is kernels.DONE else found
 
     at = 1 if fast is kernels.searchsorted else 0  # the argument whose size counts
-    least = 1 << 8 if fast in (kernels.roll, kernels.dot) else kernels.MIN_LONG
-    return Routed(original, large, at, least, fast is kernels.sort)
+    least = 1 << 8 if fast is kernels.dot else kernels.MIN_LONG
+    return Routed(original, large, at, least, fast is kernels.sort, quick)
 
 
 FUNCTIONS = {
@@ -94,7 +97,6 @@ FUNCTIONS = {
     "cumsum": kernels.cumsum,
     "interp": kernels.interp,
     "searchsorted": kernels.searchsorted,
-    "roll": kernels.roll,
     "histogram": kernels.histogram,
     "lexsort": kernels.lexsort,
     "concatenate": kernels.concatenate,
@@ -103,6 +105,9 @@ FUNCTIONS = {
     "convolve": kernels.convolve,
     "dot": kernels.dot,
 }
+# Functions that C++ does alone, by the names it knows them by.
+QUICK = {name: name for name in "sum mean max amax min amin any all std var eye roll dot median".split()}
+QUICK_LINALG = ("inv", "solve", "norm")
 # Where numpy's own functions look for these.
 _ALSO = {
     "searchsorted": (numeric,),
@@ -150,7 +155,12 @@ def install(keep: int = memory.KEEP) -> None:
     _undo.append(_core.give_back_copy)
     _undo.append(randoms.take())
     for name, fast in FUNCTIONS.items():
-        _patch(np, name, fast, _ALSO.get(name, ()))
+        _patch(np, name, fast, _ALSO.get(name, ()), QUICK.get(name, ""))
+    for name, quick in QUICK.items():
+        if name not in FUNCTIONS:
+            _patch(np, name, None, (), quick)
+    for name in QUICK_LINALG:
+        _patch(np.linalg, name, None, (), name)
     if chains:  # results may be held back only if every operator is taken over
         _core.set_instructions(opcode.opmap, getattr(opcode, "_inline_cache_entries", {}))
         _undo.append(functools.partial(_core.set_instructions, {}, {}))

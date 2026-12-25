@@ -601,8 +601,173 @@ PyObject* draw_or_pass_on(const Drawn& d, PyObject* self, PyObject* const* args,
   return d.method.pass_on(self, args, count, names);
 }
 
+// ---- a few numbers, from the functions that every bit generator offers
+
+struct Bits {  // numpy's bitgen_t
+  void* state;
+  std::uint64_t (*next_uint64)(void*);
+  std::uint32_t (*next_uint32)(void*);
+  double (*next_double)(void*);
+  std::uint64_t (*next_raw)(void*);
+};
+
+struct Source {
+  PyObject* generator = nullptr;  // its bit generator; holds a reference
+  Bits* bits = nullptr;
+  PyObject *acquire = nullptr, *release = nullptr;
+} g_source;
+
+void forget_source() {
+  Py_CLEAR(g_source.generator);
+  Py_CLEAR(g_source.acquire);
+  Py_CLEAR(g_source.release);
+}
+
+// The source of a numpy.random.Generator, or nullptr.
+Bits* source_of(PyObject* self) {
+  static PyObject* const kName = PyUnicode_InternFromString("bit_generator");
+  PyObject* g = PyObject_GetAttr(self, kName);
+  if (!g) return PyErr_Clear(), nullptr;
+  if (g != g_source.generator) {
+    forget_source();
+    PyObject *capsule = PyObject_GetAttrString(g, "capsule"), *lock = PyObject_GetAttrString(g, "lock");
+    void* p = capsule && PyCapsule_CheckExact(capsule) ? PyCapsule_GetPointer(capsule, "BitGenerator") : nullptr;
+    if (p && lock) {
+      g_source.acquire = PyObject_GetAttrString(lock, "acquire");
+      g_source.release = PyObject_GetAttrString(lock, "release");
+      if (g_source.acquire && g_source.release) {
+        g_source.bits = static_cast<Bits*>(p);
+        g_source.generator = Py_NewRef(g);
+      }
+    }
+    PyErr_Clear();
+    Py_XDECREF(capsule);
+    Py_XDECREF(lock);
+  }
+  Py_DECREF(g);
+  return g == g_source.generator ? g_source.bits : nullptr;
+}
+
+// Runs `job` with the lock of the source; false if somebody else has it.
+template <class Job>
+bool with_source(const Job& job) {
+  PyObject* const release = Py_NewRef(g_source.release);
+  PyObject* got = PyObject_CallOneArg(g_source.acquire, Py_False);  // does not wait
+  const bool mine = got == Py_True;
+  if (!got) PyErr_Clear();
+  Py_XDECREF(got);
+  if (mine) {
+    job();
+    PyObject* done = PyObject_CallNoArgs(release);
+    if (!done) PyErr_Clear();
+    Py_XDECREF(done);
+  }
+  Py_DECREF(release);
+  return mine;
+}
+
+constexpr npy_intp kFew = 4096;
+
+// The shape in an argument `size`; -1: none, -2: numpy's to read.
+npy_intp few(PyObject* size, npy_intp* shape, int& ndim) {
+  if (!size || size == Py_None) return -1;
+  const auto one = [](PyObject* o) {
+    const npy_intp k = PyLong_CheckExact(o) ? PyLong_AsSsize_t(o) : -2;
+    if (k == -1 && PyErr_Occurred()) PyErr_Clear();
+    return k < 0 || k > kFew ? npy_intp{-2} : k;
+  };
+  if (!PyTuple_CheckExact(size)) {
+    ndim = 1;
+    return shape[0] = one(size);
+  }
+  ndim = static_cast<int>(PyTuple_GET_SIZE(size));
+  if (ndim < 1 || ndim > 4) return -2;
+  npy_intp n = 1;
+  for (int i = 0; i < ndim; ++i) {
+    shape[i] = one(PyTuple_GET_ITEM(size, i));
+    if (shape[i] < 0 || (n *= shape[i]) > kFew) return -2;
+  }
+  return n;
+}
+
+// generator.random(size) and generator.integers(low, high, size), step by step
+// as numpy draws them. nullptr without an error for all else.
+PyObject* a_few(int which, PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  if (which != 0 && which != 4) return nullptr;
+  PyObject* size = nullptr;
+  for (Py_ssize_t i = 0; names && i < PyTuple_GET_SIZE(names); ++i) {
+    if (size || PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(names, i), "size") != 0) return nullptr;
+    size = args[count + i];
+  }
+  npy_intp shape[4];
+  int ndim = 0;
+  if (which == 0) {
+    if (count > 1 || (count && size)) return nullptr;
+    if (count) size = args[0];
+    const npy_intp n = few(size, shape, ndim);
+    if (n == -2) return nullptr;
+    Bits* bits = source_of(self);
+    if (!bits) return nullptr;
+    if (n == -1) {
+      double v = 0;
+      return with_source([&] { v = bits->next_double(bits->state); }) ? PyFloat_FromDouble(v) : nullptr;
+    }
+    PyObject* made = PyArray_SimpleNew(ndim, shape, NPY_DOUBLE);
+    if (!made) return nullptr;
+    auto* out = static_cast<double*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(made)));
+    if (with_source([&] { for (npy_intp i = 0; i < n; ++i) out[i] = bits->next_double(bits->state); })) return made;
+    Py_DECREF(made);
+    return nullptr;
+  }
+  if (count < 1 || count > 3 || (count == 3 && size)) return nullptr;
+  if (count == 3) size = args[2];
+  long long low = 0, high = 0;
+  int over = 0, over_too = 0;
+  const bool two = count > 1 && args[1] != Py_None;
+  if (!PyLong_CheckExact(args[0]) || (two && !PyLong_CheckExact(args[1]))) return nullptr;
+  high = PyLong_AsLongLongAndOverflow(args[two ? 1 : 0], &over);
+  if (two) low = PyLong_AsLongLongAndOverflow(args[0], &over_too);
+  if (over || over_too || std::llabs(low) > 1LL << 60 || std::llabs(high) > 1LL << 60 || high - low < 1 || high - low > 0xFFFFFFFFLL) return nullptr;
+  const npy_intp n = few(size, shape, ndim);
+  if (n == -2) return nullptr;
+  Bits* bits = source_of(self);
+  if (!bits) return nullptr;
+  const auto range = static_cast<u32>(high - low - 1);  // the largest number above `low`
+  npy_int64 single = 0;
+  npy_int64* out = &single;
+  PyObject* made = nullptr;
+  if (n >= 0) {
+    made = PyArray_SimpleNew(ndim, shape, NPY_INT64);
+    if (!made) return nullptr;
+    out = static_cast<npy_int64*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(made)));
+  }
+  const bool drawn = with_source([&] {
+    const u32 many = range + 1;
+    for (npy_intp i = 0; i < std::max<npy_intp>(n, n == -1); ++i) {
+      if (range == 0) {
+        out[i] = low;
+        continue;
+      }
+      u64 m = static_cast<u64>(bits->next_uint32(bits->state)) * many;
+      if (static_cast<u32>(m) < many) {
+        const u32 least = (0xFFFFFFFFu - range) % many;
+        while (static_cast<u32>(m) < least) m = static_cast<u64>(bits->next_uint32(bits->state)) * many;
+      }
+      out[i] = low + static_cast<npy_int64>(m >> 32);
+    }
+  });
+  if (!drawn) return Py_XDECREF(made), nullptr;
+  if (made) return made;
+  PyArray_Descr* d = PyArray_DescrFromType(NPY_INT64);
+  made = PyArray_Scalar(&single, d, nullptr);
+  Py_DECREF(d);
+  return made;
+}
+
 template <int I>
 PyObject* drawn(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  PyObject* made = a_few(I, self, args, count, names);
+  if (made || PyErr_Occurred()) return made;
   return draw_or_pass_on(g_drawn[I], self, args, count, names);
 }
 template <int I>
@@ -632,6 +797,7 @@ void add_random(py::module_& m) {
     take_all(g_old, old, fast_old);
   });
   m.def("give_back_generators", [](const py::type& generator, const py::type& old) {
+    forget_source();
     for (Drawn& d : g_drawn) d.method.give_back(reinterpret_cast<PyTypeObject*>(generator.ptr()));
     for (Drawn& d : g_old) d.method.give_back(reinterpret_cast<PyTypeObject*>(old.ptr()));
   });

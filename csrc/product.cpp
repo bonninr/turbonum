@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "chain.h"
 #include "loop.h"
 #include "parallel.h"
 #include "raised.h"
@@ -209,6 +210,89 @@ void for_types(const F& f) {
   whole.template operator()<NPY_CDOUBLE, void>();
 }
 
+// ---- small matrices: the loop at once, without the preparations of numpy
+
+vectorcallfunc g_matmul = nullptr;
+PyObject* g_matmul_ufunc = nullptr;
+npy_intp g_little = 0;
+constexpr int kFlags = FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INVALID;
+
+// numpy's loop for a type of its table, or ours in its place.
+PyUFuncGenericFunction loop_for(const PyUFuncObject* u, int type) {
+  for (int j = 0; j < u->ntypes; ++j) {
+    const char* t = u->types + 3 * j;
+    if (t[0] == type && t[1] == type && t[2] == type) return u->functions[j];
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+PyObject* quiet_product(PyObject* one, PyObject* two) {
+  if (!g_matmul_ufunc || !PyArray_CheckExact(one) || !PyArray_CheckExact(two)) return nullptr;
+  auto *a = reinterpret_cast<PyArrayObject*>(one), *b = reinterpret_cast<PyArrayObject*>(two);
+  const int type = PyArray_TYPE(a), an = PyArray_NDIM(a), bn = PyArray_NDIM(b);
+  if (type != PyArray_TYPE(b) || (type != NPY_DOUBLE && type != NPY_FLOAT) || an < 1 || an > 2 || bn < 1 || bn > 2 || !PyArray_ISALIGNED(a) || !PyArray_ISALIGNED(b) ||
+      !PyArray_ISNOTSWAPPED(a) || !PyArray_ISNOTSWAPPED(b))
+    return nullptr;
+  const npy_intp m = an == 2 ? PyArray_DIM(a, 0) : 1, k = PyArray_DIM(a, an - 1), n = bn == 2 ? PyArray_DIM(b, 1) : 1;
+  if (k != PyArray_DIM(b, 0) || m == 0 || k == 0 || n == 0 || m > 256 || n > 256 || k > 4096 || m * k * n > 4096) return nullptr;
+  static const PyUFuncGenericFunction kDouble = loop_for(reinterpret_cast<PyUFuncObject*>(g_matmul_ufunc), NPY_DOUBLE), kSingle = loop_for(reinterpret_cast<PyUFuncObject*>(g_matmul_ufunc), NPY_FLOAT);
+  const PyUFuncGenericFunction loop = type == NPY_DOUBLE ? kDouble : kSingle;
+  if (!loop) return nullptr;
+  const npy_intp item = type == NPY_DOUBLE ? 8 : 4;
+  npy_intp shape[2];
+  int ndim = 0;
+  if (an == 2) shape[ndim++] = m;
+  if (bn == 2) shape[ndim++] = n;
+  PyObject* made = PyArray_SimpleNew(ndim, shape, type);
+  if (!made) return nullptr;
+  const auto step = [](PyArrayObject* x, int axis) { return PyArray_DIM(x, axis) == 1 ? 0 : PyArray_STRIDE(x, axis); };
+  const npy_intp sizes[4] = {1, m, k, n};
+  const npy_intp steps[9] = {0, 0, 0, an == 2 ? step(a, 0) : 0, step(a, an - 1), step(b, 0), bn == 2 ? step(b, 1) : 0, m == 1 ? 0 : (bn == 2 ? n : 1) * item, n == 1 ? 0 : item};
+  char* args[3] = {PyArray_BYTES(a), PyArray_BYTES(b), PyArray_BYTES(reinterpret_cast<PyArrayObject*>(made))};
+  if (std::fetestexcept(kFlags)) std::feclearexcept(FE_ALL_EXCEPT);
+  loop(args, sizes, steps, nullptr);
+  ++g_little;
+  return PyArray_Return(reinterpret_cast<PyArrayObject*>(made));
+}
+
+PyObject* little_product(PyObject* one, PyObject* two) {
+  PyObject* made = quiet_product(one, two);
+  if (!made) return nullptr;
+  if (const int raised = std::fetestexcept(kFlags)) {
+    std::feclearexcept(FE_ALL_EXCEPT);
+    if (PyUFunc_GiveFloatingpointErrors("matmul", numpys_flags(raised)) < 0) {
+      Py_DECREF(made);
+      return nullptr;
+    }
+  }
+  return made;
+}
+
+namespace {
+
+PyObject* matmul_call(PyObject* self, PyObject* const* args, std::size_t flags, PyObject* names) {
+  if (waiting() && !settle_all()) return nullptr;
+  if (PyVectorcall_NARGS(flags) == 2 && !names) {
+    PyObject* made = little_product(args[0], args[1]);
+    if (made || PyErr_Occurred()) return made;
+  }
+  return g_matmul(self, args, flags, names);
+}
+
+void take_small_products(const py::object& ufunc, bool take) {
+  auto* u = reinterpret_cast<PyUFuncObject*>(ufunc.ptr());
+  if (!PyObject_TypeCheck(ufunc.ptr(), &PyUFunc_Type)) return;
+  if (take && u->vectorcall != &matmul_call) {
+    g_matmul = u->vectorcall;
+    if (!g_matmul_ufunc) g_matmul_ufunc = Py_NewRef(ufunc.ptr());
+    u->vectorcall = &matmul_call;
+  } else if (!take && u->vectorcall == &matmul_call) {
+    u->vectorcall = g_matmul;
+  }
+}
+
 // Puts the loops above in place of those of numpy.matmul, or numpy's back.
 void take_products(const py::object& ufunc, bool take) {
   auto* u = reinterpret_cast<PyUFuncObject*>(ufunc.ptr());
@@ -227,6 +311,7 @@ void take_products(const py::object& ufunc, bool take) {
       break;
     }
   });
+  take_small_products(ufunc, take);
 }
 
 int import_ufuncs() {
@@ -240,6 +325,7 @@ void add_product(py::module_& m) {
   if (import_ufuncs() < 0) throw py::error_already_set();
   m.def("take_products", &take_products, py::arg("ufunc"), py::arg("take"));
   m.def("products", [] { return g_products; });
+  m.def("little_products", [] { return g_little; });
 }
 
 }  // namespace turbo

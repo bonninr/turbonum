@@ -11,6 +11,8 @@
 #include <numpy/arrayobject.h>
 
 #include <cstddef>
+#include <cstring>
+#include <vector>
 #include <structmember.h>
 
 #include "keys.h"
@@ -30,7 +32,13 @@ struct Routed {
   Py_ssize_t at;    // the argument whose size counts
   Py_ssize_t most;  // items of a small array
   int sorts;
+  Quick quick;      // or nullptr
 };
+
+std::vector<QuickEntry>& quick_functions() {
+  static auto* all = new std::vector<QuickEntry>;
+  return *all;
+}
 
 Routed* self_of(PyObject* o) { return reinterpret_cast<Routed*>(o); }
 
@@ -67,6 +75,10 @@ PyObject* sorted(PyArrayObject* a) {
 PyObject* call(PyObject* self, PyObject* const* args, std::size_t flags, PyObject* names) {
   Routed* r = self_of(self);
   const Py_ssize_t count = PyVectorcall_NARGS(flags);
+  if (r->quick) {
+    PyObject* made = r->quick(args, count, names);
+    if (made || PyErr_Occurred()) return made;
+  }
   if (count > r->at && PyArray_CheckExact(args[r->at])) {
     auto* a = reinterpret_cast<PyArrayObject*>(args[r->at]);
     if (PyArray_SIZE(a) < r->most) {
@@ -92,7 +104,8 @@ PyObject* make(PyTypeObject* type, PyObject* args, PyObject*) {
   PyObject *small, *large;
   Py_ssize_t at, most;
   int sorts;
-  if (!PyArg_ParseTuple(args, "OOnnp", &small, &large, &at, &most, &sorts)) return nullptr;
+  const char* name = "";
+  if (!PyArg_ParseTuple(args, "OOnnp|s", &small, &large, &at, &most, &sorts, &name)) return nullptr;
   auto* r = reinterpret_cast<Routed*>(type->tp_alloc(type, 0));
   if (!r) return nullptr;
   r->call = call;
@@ -101,6 +114,9 @@ PyObject* make(PyTypeObject* type, PyObject* args, PyObject*) {
   r->at = at;
   r->most = most;
   r->sorts = sorts;
+  r->quick = nullptr;
+  for (const QuickEntry& e : quick_functions())
+    if (std::strcmp(e.name, name) == 0) r->quick = e.function;
   return reinterpret_cast<PyObject*>(r);
 }
 
@@ -160,6 +176,8 @@ void* slot(F* f) {
 }
 
 }  // namespace
+
+void add_quick(const QuickEntry* entries, std::size_t count) { quick_functions().insert(quick_functions().end(), entries, entries + count); }
 
 void add_routed(py::module_& m) {
   PyType_Slot slots[] = {

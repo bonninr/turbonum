@@ -23,6 +23,8 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -37,6 +39,7 @@ namespace py = pybind11;
 namespace turbo {
 namespace {
 
+constexpr int kFlags = FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INVALID;
 constexpr int kWeakInt = 100, kWeakFloat = 101, kWeakComplex = 102;  // Python's own numbers, next to numpy's types
 
 struct Ref {  // owns a reference
@@ -85,6 +88,7 @@ bool is_plain(int type) {
 // The type of an input as numpy sees it, or -1.
 int type_of(PyObject* o) {
   int type = -1;
+  if (Py_IS_TYPE(o, &PyDoubleArrType_Type)) return NPY_DOUBLE;
   if (PyArray_CheckExact(o)) {
     auto* a = reinterpret_cast<PyArrayObject*>(o);
     if (PyArray_ISALIGNED(a) && PyArray_ISNOTSWAPPED(a)) type = PyArray_TYPE(a);
@@ -217,7 +221,180 @@ struct Iterators {  // one for each thread
 };
 
 // Calls taken over, and the reason why the last one was not: for tests.
-npy_intp g_taken = 0, g_reason = 0;
+npy_intp g_taken = 0, g_reason = 0, g_little = 0;
+
+constexpr npy_intp kFew = 2048;  // elements that are done sooner than a thread could help, with the lock held
+constexpr int kFewAxes = 6;
+
+// A number as the loop reads it; false if numpy has to look at it.
+bool put_number(PyObject* o, int given, int wanted, char* to) {
+  if (wanted == NPY_DOUBLE) {
+    double v;
+    if (given == kWeakFloat || Py_IS_TYPE(o, &PyDoubleArrType_Type)) {
+      v = PyFloat_AS_DOUBLE(o);
+    } else if (given == kWeakInt) {
+      int over = 0;
+      const long long whole = PyLong_AsLongLongAndOverflow(o, &over);
+      if (over || std::llabs(whole) > 1LL << 53) return false;
+      v = static_cast<double>(whole);
+    } else {
+      return false;
+    }
+    std::memcpy(to, &v, sizeof v);
+    return true;
+  }
+  if (wanted == NPY_FLOAT && given == kWeakFloat && !(std::fabs(PyFloat_AS_DOUBLE(o)) > FLT_MAX)) {
+    const float v = static_cast<float>(PyFloat_AS_DOUBLE(o));
+    std::memcpy(to, &v, sizeof v);
+    return true;
+  }
+  if (wanted == NPY_INTP && given == kWeakInt) {
+    int over = 0;
+    const long long whole = PyLong_AsLongLongAndOverflow(o, &over);
+    const npy_intp v = static_cast<npy_intp>(whole);
+    if (over || v != whole) return false;
+    std::memcpy(to, &v, sizeof v);
+    return true;
+  }
+  return false;
+}
+
+// The result of a call for few elements, at once: numpy's own way there takes
+// longer than the loop. nullptr without an error for what is numpy's to do.
+PyObject* little(Whole& w, PyObject* const* args) {
+  const PyUFuncObject* u = w.ufunc;
+  const int nin = u->nin;
+  std::array<int, kMaxArgs> given{};
+  int ndim = 0;
+  for (int i = 0; i < nin; ++i) {
+    if (!PyArray_CheckExact(args[i])) continue;
+    auto* a = reinterpret_cast<PyArrayObject*>(args[i]);
+    ndim = std::max(ndim, PyArray_NDIM(a));
+  }
+  if (ndim == 0 || ndim > kFewAxes) return nullptr;
+  npy_intp shape[kFewAxes], total = 1;
+  for (int k = 1; k <= ndim; ++k) {
+    npy_intp size = 1;
+    for (int i = 0; i < nin; ++i) {
+      if (!PyArray_CheckExact(args[i])) continue;
+      auto* a = reinterpret_cast<PyArrayObject*>(args[i]);
+      const npy_intp own = k <= PyArray_NDIM(a) ? PyArray_DIM(a, PyArray_NDIM(a) - k) : 1;
+      if (own == 1 || own == size) continue;
+      if (size != 1) return nullptr;
+      size = own;
+    }
+    shape[ndim - k] = size;
+    total *= size;
+  }
+  if (total == 0 || total > kFew) return nullptr;
+  for (int i = 0; i < nin; ++i)
+    if ((given[static_cast<std::size_t>(i)] = type_of(args[i])) < 0) return nullptr;
+  const Resolved& found = resolve(w, given);
+  if (!found.loop) return nullptr;
+  const Resolved r = found;
+
+  alignas(16) char numbers[kMaxArgs][16];
+  char* at[kMaxArgs];
+  npy_intp steps[kMaxArgs][kFewAxes];
+  Gather turn[kMaxArgs] = {};
+  npy_intp wide[kMaxArgs] = {};
+  bool turns_any = false;
+  for (int i = 0; i < nin; ++i) {
+    const auto k = static_cast<std::size_t>(i);
+    npy_intp* own = steps[i];
+    std::fill(own, own + ndim, npy_intp{0});
+    PyArrayObject* a = PyArray_CheckExact(args[i]) ? reinterpret_cast<PyArrayObject*>(args[i]) : nullptr;
+    if (!a) {
+      at[i] = numbers[i];
+      if (put_number(args[i], given[k], r.types[k], numbers[i])) continue;
+      const Ref one(as_array(args[i], given[k], r.types[k]));
+      if (!one.o) {
+        PyErr_Clear();
+        return nullptr;
+      }
+      const Gather g = gather_of(PyArray_TYPE(one.array()), r.types[k]);
+      if (!g) return nullptr;
+      g(PyArray_BYTES(one.array()), 0, 1, 0, 1, numbers[i]);
+      continue;
+    }
+    at[i] = PyArray_BYTES(a);
+    const int behind = ndim - PyArray_NDIM(a);
+    npy_intp after = 1;
+    for (int d = PyArray_NDIM(a); d-- > 0;) {
+      if (PyArray_DIM(a, d) == 1) continue;
+      const npy_intp step = PyArray_STRIDE(a, d);
+      if (step < after) return nullptr;  // lies in memory in another order, and so would numpy's result
+      own[behind + d] = after = step;
+    }
+    if (!PyArray_EquivTypenums(given[k], r.types[k])) {
+      turn[i] = gather_of(given[k], r.types[k]);
+      if (!turn[i]) return nullptr;
+      wide[i] = r.loop->sizes[k];
+      turns_any = true;
+    }
+  }
+  PyObject* made = PyArray_SimpleNew(ndim, shape, r.types[static_cast<std::size_t>(nin)]);
+  if (!made) return nullptr;
+  const npy_intp item = r.loop->sizes[static_cast<std::size_t>(nin)];
+  // Axes of one item go; those that all operands walk through as one are one.
+  int axes = 0;
+  for (int k = 0; k < ndim; ++k) {
+    if (shape[k] == 1) continue;
+    bool joins = axes > 0;
+    for (int i = 0; i < nin && joins; ++i) joins = steps[i][axes - 1] == steps[i][k] * shape[k];
+    if (!joins) ++axes;
+    shape[axes - 1] = joins ? shape[axes - 1] * shape[k] : shape[k];
+    for (int i = 0; i < nin; ++i) steps[i][axes - 1] = steps[i][k];
+  }
+  if (axes == 0) {
+    axes = 1;
+    shape[0] = 1;
+    for (int i = 0; i < nin; ++i) steps[i][0] = 0;
+  }
+  const int line = axes - 1;
+  const npy_intp n = shape[line];
+  char* out = PyArray_BYTES(reinterpret_cast<PyArrayObject*>(made));
+  if (std::fetestexcept(kFlags)) std::feclearexcept(FE_ALL_EXCEPT);
+  npy_intp place[kFewAxes] = {};
+  std::unique_ptr<char[]> turned;
+  if (turns_any) turned.reset(new char[static_cast<std::size_t>(n * 16 * nin)]);
+  for (npy_intp done = 0;;) {
+    char* now[kMaxArgs];
+    npy_intp by[kMaxArgs];
+    for (int i = 0; i < nin; ++i) {
+      now[i] = at[i];
+      by[i] = steps[i][line];
+      if (turn[i]) {
+        char* to = turned.get() + i * n * 16;
+        if (by[i] || n == 1) turn[i](at[i], 0, 1, by[i], n, to);
+        else turn[i](at[i], 0, 1, 0, 1, to);
+        now[i] = to;
+        by[i] = by[i] ? wide[i] : 0;
+      }
+    }
+    now[nin] = out;
+    by[nin] = item;
+    run_piece(*r.loop, now, n, by, r.data);
+    done += n;
+    if (done >= total) break;
+    out += n * item;
+    for (int k = line - 1; k >= 0; --k) {
+      const bool wraps = ++place[k] == shape[k];
+      for (int i = 0; i < nin; ++i) at[i] += wraps ? -steps[i][k] * (shape[k] - 1) : steps[i][k];
+      if (!wraps) break;
+      place[k] = 0;
+    }
+  }
+  if (const int raised = std::fetestexcept(kFlags)) {
+    std::feclearexcept(FE_ALL_EXCEPT);
+    if (PyUFunc_GiveFloatingpointErrors(u->name, numpys_flags(raised)) < 0) {
+      Py_DECREF(made);
+      return nullptr;
+    }
+  }
+  ++g_little;
+  return made;
+}
 
 PyObject* no(int reason) {
   g_reason = reason;
@@ -414,6 +591,10 @@ PyObject* call(PyObject* self, PyObject* const* args, std::size_t flags, PyObjec
     npy_intp most = 0;
     for (int i = 0; i < std::min<Py_ssize_t>(count, w->ufunc->nin); ++i)
       if (PyArray_CheckExact(args[i])) most = std::max(most, PyArray_SIZE(reinterpret_cast<PyArrayObject*>(args[i])));
+    if (most > 0 && most <= kFew && count == w->ufunc->nin && !names && !waiting()) {
+      PyObject* found = little(*w, args);
+      if (found || PyErr_Occurred()) return found;
+    }
     if (most >= 160) {
       PyObject* found = whole(*w, args, count, names);
       if (found || PyErr_Occurred()) return found;
@@ -465,6 +646,7 @@ void add_whole(py::module_& m) {
   if (import_ufuncs() != 0) throw py::error_already_set();
   m.def("take_over", &take_over, py::arg("ufunc"), py::arg("grain"));
   m.def("give_back", &give_back, py::arg("ufunc"));
+  m.def("little_calls", [] { return g_little; });
   m.def("whole_calls", [] { return py::make_tuple(g_taken, g_reason); });
 }
 

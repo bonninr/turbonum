@@ -19,7 +19,6 @@ MIN_BYTES = 1 << 20   # of a line, where numpy has a fast loop too
 MIN_PLACES = 1 << 19  # items to look through for those that are not zero
 MIN_WORK = 1 << 21    # products of a sliding sum
 MOST_SLID = 8192      # items that slide along; longer sums are cut by BLAS itself
-MIN_ROLLED = 1 << 10  # bytes; numpy takes some 10 us for a call
 MIN_DOT = 1 << 12     # products of whole numbers
 MIN_ITEMS = 1 << 17   # of an array, before its rows are shared out
 _TYPES = {np.dtype(c).num for c in "dfilqILQ"}  # C types: 'l' and 'q' may be the same size
@@ -383,19 +382,3 @@ def searchsorted(original, a, v, side="left", sorter=None):
     if v.ndim != 1 or not (a[1:] >= a[:-1]).all() or a[-1] != a[-1]:
         return None
     return split.rows(lambda part: original(a, part, side), v)
-
-
-def roll(original, a, shift, axis=None):
-    if type(a) is not np.ndarray or not a.flags.c_contiguous or a.nbytes < MIN_ROLLED:
-        return None
-    if axis is None:
-        if type(shift) is not int:
-            return None
-        found = _core.roll(a.reshape(-1), [shift], [0])
-        return None if found is None else found.reshape(a.shape)
-    shifts, axes = (v if type(v) is tuple else (v,) for v in (shift, axis))
-    if len(shifts) != len(axes) or any(type(v) is not int for v in (*shifts, *axes)):
-        return None
-    if any(not -a.ndim <= k < a.ndim for k in axes):
-        return None
-    return _core.roll(a, shifts, [k % a.ndim for k in axes])

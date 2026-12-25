@@ -42,9 +42,6 @@ npy_intp g_least = 1 << 14;      // fewest elements of a chain
 bool g_turns = false;            // numpy turns the operands of some sums and products
 npy_intp g_held = 0, g_ran = 0;  // results held back, and operations that ran within chains: for tests
 
-// Lines of a leaf one after the other, in the type that the loop reads.
-using Gather = void (*)(const char* in, npy_intp outer, npy_intp rows, npy_intp step, npy_intp n, char* out);
-
 struct Truth {  // a boolean: every byte but zero is true
   std::uint8_t byte;
 };
@@ -109,6 +106,8 @@ Gather with_type(int type, const F& f) {
   }
 }
 
+}  // namespace
+
 Gather gather_of(int from, int to) {
   if (from == NPY_BOOL && to == NPY_BOOL) return &gather<std::uint8_t, std::uint8_t>;  // as it is
   if (from == NPY_BOOL) return with_type(to, [](auto b) -> Gather { return &gather<Truth, decltype(b)>; });
@@ -119,6 +118,8 @@ Gather gather_of(int from, int to) {
     });
   });
 }
+
+namespace {
 
 npy_intp size_of(int type) {
   PyArray_Descr* d = PyArray_DescrFromType(type);

@@ -11,12 +11,15 @@
 #define NO_IMPORT_ARRAY
 #define PY_ARRAY_UNIQUE_SYMBOL turbonum_array
 #include <numpy/arrayobject.h>
+#include <numpy/arrayscalars.h>
 #include <numpy/npy_math.h>
 #include <numpy/ufuncobject.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cfenv>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -26,8 +29,11 @@
 
 #include "chain.h"
 #include "loop.h"
+#include "method.h"
 #include "pool.h"
 #include "raised.h"
+#include "reduce.h"
+#include "routed.h"
 
 namespace py = pybind11;
 
@@ -35,6 +41,7 @@ namespace turbo {
 namespace {
 
 constexpr npy_intp kGrain = 1 << 15;
+constexpr npy_intp kSmall = 4096;  // items that take less time than letting go of the lock
 
 // Where the innermost two axes both go and do not join into one line, numpy
 // copies lines into a buffer of this many items and adds that as one line,
@@ -218,11 +225,24 @@ struct AddWhole {
 using Values = void (*)(char*, const char*, npy_intp, npy_intp, npy_intp, npy_intp, npy_intp);
 using Lines = void (*)(char*, const char*, npy_intp, npy_intp, npy_intp, npy_intp);
 
+struct Axes {  // from the outermost one
+  static constexpr int kMost = 8;
+  std::array<Axis, kMost> all;
+  std::size_t count = 0;
+  std::size_t size() const { return count; }
+  bool empty() const { return count == 0; }
+  Axis& operator[](std::size_t k) { return all[k]; }
+  const Axis& operator[](std::size_t k) const { return all[k]; }
+  Axis& back() { return all[count - 1]; }
+  const Axis& back() const { return all[count - 1]; }
+  void push_back(const Axis& a) { all[count++] = a; }
+};
+
 struct Work {
   Line line;
   Values values = nullptr;
   Lines lines = nullptr;
-  std::vector<Axis> axes;  // from the outermost one
+  Axes axes;
   bool exact = false;      // numpy's own loops, which choose among NaNs
   int item = 0;            // of floating-point numbers that are added, else 0
 
@@ -274,6 +294,7 @@ struct Work {
 };
 
 // The original methods, and who has which operation.
+PyObject* g_ufuncs[6] = {};    // in the order of Kind
 PyObject* g_reduce = nullptr;  // known from the first use on: ours may be bound somewhere
 bool g_taken = false;
 std::array<std::pair<const PyObject*, Kind>, 6> g_kinds;
@@ -300,9 +321,10 @@ const Loop* find_loop(const PyUFuncObject* u, int type, void*& data) {
   return nullptr;
 }
 
-// The sum of a long line by threads, cut where numpy halves it.
-template <class T>
-T long_sum(const char* a, npy_intp n, npy_intp step, std::atomic<int>& raised) {
+// The sum of a long line by threads, cut where numpy halves it: part(at, n) is
+// the sum of n items from place `at` on.
+template <class T, class Sum>
+T long_made(npy_intp n, std::atomic<int>& raised, const Sum& sum_of) {
   struct Part {
     npy_intp at, n;
   };
@@ -320,7 +342,7 @@ T long_sum(const char* a, npy_intp n, npy_intp step, std::atomic<int>& raised) {
   std::vector<T> sums(parts.size());
   run(static_cast<int>(parts.size()), [&](int t) {
     const Part p = parts[static_cast<std::size_t>(t)];
-    watched(raised, [&] { sums[static_cast<std::size_t>(t)] = pairwise<T>(a + p.at * step, p.n, step); });
+    watched(raised, [&] { sums[static_cast<std::size_t>(t)] = sum_of(p.at, p.n); });
   });
   std::size_t next = 0;
   const auto join = [&](const auto& self, npy_intp size) -> T {
@@ -333,6 +355,10 @@ T long_sum(const char* a, npy_intp n, npy_intp step, std::atomic<int>& raised) {
   T sum{};
   watched(raised, [&] { sum = join(join, n); });
   return sum;
+}
+template <class T>
+T long_sum(const char* a, npy_intp n, npy_intp step, std::atomic<int>& raised) {
+  return long_made<T>(n, raised, [&](npy_intp at, npy_intp many) { return pairwise<T>(a + at * step, many, step); });
 }
 
 // Whether any of the values is NaN, or zero if that counts as well.
@@ -354,10 +380,10 @@ PyObject* reduce(PyObject* self, PyArrayObject* a, PyObject* axis, PyObject* dty
   const Kind kind = kind_of(self);
   const npy_intp total = PyArray_SIZE(a);
   const int ndim = PyArray_NDIM(a), type = PyArray_TYPE(a);
-  if (kind == Kind::none || total < 256 || ndim == 0 || !PyArray_ISALIGNED(a) || !PyArray_ISNOTSWAPPED(a)) return nullptr;
+  if (kind == Kind::none || total == 0 || ndim == 0 || ndim > Axes::kMost || !PyArray_ISALIGNED(a) || !PyArray_ISNOTSWAPPED(a)) return nullptr;
   if (!(type == NPY_BOOL || PyTypeNum_ISINTEGER(type) || type == NPY_FLOAT || type == NPY_DOUBLE)) return nullptr;
 
-  std::array<bool, NPY_MAXDIMS> goes{};
+  std::array<bool, Axes::kMost> goes{};
   const auto mark = [&](PyObject* o) {
     if (!PyLong_CheckExact(o)) return false;
     const long k = PyLong_AsLong(o);
@@ -424,7 +450,7 @@ PyObject* reduce(PyObject* self, PyArrayObject* a, PyObject* axis, PyObject* dty
 
   // The axes from the innermost one, sorted by their steps as numpy does it.
   // Those of one item have no step, so they stay where they come up.
-  std::array<int, NPY_MAXDIMS> order;
+  std::array<int, Axes::kMost> order;
   const auto step_of = [&](int i) { return PyArray_DIM(a, i) == 1 ? 0 : std::abs(PyArray_STRIDE(a, i)); };
   for (int k = 0; k < ndim; ++k) {
     const int i = ndim - 1 - k;
@@ -440,8 +466,8 @@ PyObject* reduce(PyObject* self, PyArrayObject* a, PyObject* axis, PyObject* dty
     order[static_cast<std::size_t>(at)] = i;
   }
   // The result lies in memory in that order too.
-  std::array<npy_intp, NPY_MAXDIMS> shape{}, steps{};
-  std::array<int, NPY_MAXDIMS> place{};
+  std::array<npy_intp, Axes::kMost> shape{}, steps{};
+  std::array<int, Axes::kMost> place{};
   int kept = 0;
   for (int i = 0; i < ndim; ++i) {
     const auto k = static_cast<std::size_t>(i);
@@ -452,7 +478,7 @@ PyObject* reduce(PyObject* self, PyArrayObject* a, PyObject* axis, PyObject* dty
   if (!descr) return nullptr;
   const npy_intp item = PyDataType_ELSIZE(descr);
   npy_intp out_step = item;
-  std::vector<Axis> list;  // from the innermost one
+  Axes list;  // from the innermost one
   for (int k = 0; k < ndim; ++k) {
     const auto i = static_cast<std::size_t>(order[static_cast<std::size_t>(k)]);
     const npy_intp size = PyArray_DIM(a, static_cast<int>(i));
@@ -473,7 +499,7 @@ PyObject* reduce(PyObject* self, PyArrayObject* a, PyObject* axis, PyObject* dty
   PyObject* made = PyArray_NewFromDescr(&PyArray_Type, descr, kept, shape.data(), steps.data(), nullptr, 0, nullptr);
   if (!made) return nullptr;
   auto* r = reinterpret_cast<PyArrayObject*>(made);
-  w.axes.assign(list.rbegin(), list.rend());
+  for (std::size_t k = list.size(); k-- > 0;) w.axes.push_back(list[k]);
   w.line.item_in = PyArray_ITEMSIZE(a);
   w.line.item_out = item;
 
@@ -498,11 +524,18 @@ PyObject* reduce(PyObject* self, PyArrayObject* a, PyObject* axis, PyObject* dty
     if (w.axes[k].kept && (cut == w.axes.size() || w.axes[cut].size < std::min<npy_intp>(worth, w.axes[k].size))) cut = k;
   const bool free_order = whole;  // any order gives the same value
 
-  Py_BEGIN_ALLOW_THREADS
+  const bool small = total <= kSmall;
+  PyThreadState* const thread = small ? nullptr : PyEval_SaveThread();
 again_exact:
   if (alone || (w.exact && values == 1)) {
     set_start();
-    watched(raised, [&] { w.walk(0, out, in, true); });
+    if (small) {
+      if (std::fetestexcept(FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INVALID)) std::feclearexcept(FE_ALL_EXCEPT);
+      w.walk(0, out, in, true);
+      raised |= std::fetestexcept(FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INVALID);
+    } else {
+      watched(raised, [&] { w.walk(0, out, in, true); });
+    }
   } else if (cut < w.axes.size() && w.axes[cut].size >= 2 && !(free_order && w.axes[cut].size < worth && !w.axes[0].kept)) {
     set_start();
     const Axis whole_axis = w.axes[cut];
@@ -591,7 +624,7 @@ again_exact:
       goto again_exact;
     }
   }
-  Py_END_ALLOW_THREADS
+  if (thread) PyEval_RestoreThread(thread);
 
   if (again) {
     Py_DECREF(made);
@@ -615,7 +648,7 @@ npy_intp g_reduced = 0;
 PyObject* reduce_method(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
   const Py_ssize_t named = names ? PyTuple_GET_SIZE(names) : 0;
   if (waiting() && !settle_all()) return nullptr;
-  if (count >= 1 && count + named <= 7 && PyArray_CheckExact(args[0]) && PyArray_SIZE(reinterpret_cast<PyArrayObject*>(args[0])) >= 256) {
+  if (count >= 1 && count + named <= 7 && PyArray_CheckExact(args[0]) && PyArray_SIZE(reinterpret_cast<PyArrayObject*>(args[0])) > 0) {
     PyObject* all[7] = {args[0], nullptr, Py_None, Py_None, Py_False, nullptr, Py_True};
     static const char* const kNames[7] = {"array", "axis", "dtype", "out", "keepdims", "initial", "where"};
     for (Py_ssize_t i = 1; i < count; ++i) all[i] = args[i];
@@ -646,6 +679,233 @@ PyObject* reduce_method(PyObject* self, PyObject* const* args, Py_ssize_t count,
   return PyObject_Vectorcall(g_reduce, to, static_cast<std::size_t>(count + 1), names);
 }
 
+// ---- a.sum(), np.mean(a, axis=0) and the like without the way through Python
+
+// A mean or a deviation is numpy's formula, step by step.
+
+template <class T>
+T divided(T sum, npy_intp n) {  // as numpy does it, in double precision
+  return static_cast<T>(static_cast<double>(sum) / static_cast<double>(n));
+}
+
+constexpr int kFlags = FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INVALID;
+
+PyObject* mean_of(PyArrayObject* a, PyObject* axis, bool keepdims) {
+  const int type = PyArray_TYPE(a);
+  static PyObject* const kDouble = reinterpret_cast<PyObject*>(PyArray_DescrFromType(NPY_DOUBLE));
+  const bool whole = type == NPY_BOOL || PyTypeNum_ISINTEGER(type);
+  PyObject* made = reduce(g_ufuncs[0], a, axis, whole ? kDouble : Py_None, keepdims);
+  if (!made) return nullptr;
+  const npy_intp values = PyArray_CheckExact(made) ? PyArray_SIZE(reinterpret_cast<PyArrayObject*>(made)) : 1, n = PyArray_SIZE(a) / values;
+  if (std::fetestexcept(kFlags)) std::feclearexcept(FE_ALL_EXCEPT);
+  const bool one = !PyArray_CheckExact(made);
+  if (one) {
+    if (type == NPY_FLOAT) PyArrayScalar_ASSIGN(made, Float, divided(PyArrayScalar_VAL(made, Float), n));
+    else PyArrayScalar_ASSIGN(made, Double, divided(PyArrayScalar_VAL(made, Double), n));
+  } else {
+    void* at = PyArray_DATA(reinterpret_cast<PyArrayObject*>(made));
+    if (type == NPY_FLOAT)
+      for (npy_intp i = 0; i < values; ++i) static_cast<float*>(at)[i] = divided(static_cast<float*>(at)[i], n);
+    else
+      for (npy_intp i = 0; i < values; ++i) static_cast<double*>(at)[i] /= static_cast<double>(n);
+  }
+  if (const int raised = std::fetestexcept(kFlags)) {
+    std::feclearexcept(FE_ALL_EXCEPT);
+    if (PyUFunc_GiveFloatingpointErrors(one ? "scalar divide" : "divide", numpys_flags(raised)) < 0) {
+      Py_DECREF(made);
+      return nullptr;
+    }
+  }
+  return made;
+}
+
+// The sum of numbers that are made when they are needed: make(from, n, to).
+template <class T, class Make>
+T sum_made(npy_intp at, npy_intp n, const Make& make) {
+  if (n <= 128) {
+    T some[128];
+    make(at, n, some);
+    return pairwise<T>(reinterpret_cast<const char*>(some), n, sizeof(T));
+  }
+  npy_intp half = n / 2;
+  half -= half % 8;
+  const T left = sum_made<T>(at, half, make);
+  return left + sum_made<T>(at + half, n - half, make);
+}
+
+// The variance of `n` numbers, or its root: for every one of `outer` times
+// `inner` lines, whose items are `inner` apart. False for what numpy has to do.
+template <class T>
+bool vary(const T* v, npy_intp outer, npy_intp n, npy_intp inner, npy_intp freedom, bool root, T* out) {
+  const bool centred = freedom > 0;  // else the sum of the squares as they are
+  std::atomic<int> raised{0};
+  const npy_intp total = outer * n * inner;
+  const bool alone = threads() < 2 || is_inline();
+  const auto finish = [&](T sum) {
+    const T var = centred ? divided(sum, freedom) : sum;
+    return root ? std::sqrt(var) : var;
+  };
+  if (inner == 1) {
+    const npy_intp pieces = alone ? 1 : std::clamp<npy_intp>(total / (kGrain / 2), 1, std::min<npy_intp>(outer, 3 * threads()));
+    if (outer < 4 && n >= 2 * kGrain && !alone) {
+      for (npy_intp j = 0; j < outer; ++j) {
+        const T* line = v + j * n;
+        const T mean = centred ? divided(T(0) + long_sum<T>(reinterpret_cast<const char*>(line), n, sizeof(T), raised), n) : T(0);
+        const T squares = long_made<T>(n, raised, [&](npy_intp at, npy_intp many) {
+          return sum_made<T>(at, many, [&](npy_intp from, npy_intp some, T* to) {
+            for (npy_intp i = 0; i < some; ++i) {
+              const T x = line[from + i] - mean;
+              to[i] = x * x;
+            }
+          });
+        });
+        watched(raised, [&] { out[j] = finish(T(0) + squares); });
+      }
+    } else {
+      run(static_cast<int>(pieces), [&](int t) {
+        watched(raised, [&] {
+          for (npy_intp j = outer * t / pieces; j < outer * (t + 1) / pieces; ++j) {
+            const T* line = v + j * n;
+            const T mean = centred ? divided(T(0) + pairwise<T>(reinterpret_cast<const char*>(line), n, sizeof(T)), n) : T(0);
+            out[j] = finish(T(0) + sum_made<T>(0, n, [&](npy_intp from, npy_intp some, T* to) {
+              for (npy_intp i = 0; i < some; ++i) {
+                const T x = line[from + i] - mean;
+                to[i] = x * x;
+              }
+            }));
+          }
+        });
+      });
+    }
+  } else {
+    // Some columns at a time: every step takes them from one line to the next.
+    constexpr npy_intp kLeastColumns = 32 / sizeof(T), kMostColumns = 512;
+    const npy_intp wide = std::clamp<npy_intp>(alone ? kMostColumns : inner * outer / (3 * threads()) / kLeastColumns * kLeastColumns, kLeastColumns, kMostColumns);
+    const npy_intp blocks = (inner + wide - 1) / wide, tasks = outer * blocks;
+    const npy_intp pieces = alone ? 1 : std::clamp<npy_intp>(total / (kGrain / 2), 1, std::min<npy_intp>(tasks, 3 * threads()));
+    run(static_cast<int>(pieces), [&](int t) {
+      watched(raised, [&] {
+        for (npy_intp k = tasks * t / pieces; k < tasks * (t + 1) / pieces; ++k) {
+          const npy_intp from = k % blocks * wide, some = std::min(wide, inner - from);
+          const T* first = v + k / blocks * n * inner + from;
+          T mean[kMostColumns], sum[kMostColumns];
+          std::fill_n(mean, some, T(0));
+          std::fill_n(sum, some, T(0));
+          for (npy_intp i = 0; i < n && centred; ++i)
+            for (npy_intp c = 0; c < some; ++c) mean[c] += first[i * inner + c];
+          for (npy_intp c = 0; c < some && centred; ++c) mean[c] = divided(mean[c], n);
+          for (npy_intp i = 0; i < n; ++i)
+            for (npy_intp c = 0; c < some; ++c) {
+              const T x = first[i * inner + c] - mean[c];
+              sum[c] += x * x;
+            }
+          for (npy_intp c = 0; c < some; ++c) out[k / blocks * inner + from + c] = finish(sum[c]);
+        }
+      });
+    });
+  }
+  // What was raised numpy reports, step by step, and it knows which NaN comes out.
+  return !(raised & kFlags) && !any_odd(reinterpret_cast<const char*>(out), outer * inner, sizeof(T) == 4 ? NPY_FLOAT : NPY_DOUBLE, false);
+}
+
+PyObject* variance_of(PyArrayObject* a, PyObject* axis, bool keepdims, npy_intp ddof, bool root, bool squares = false) {
+  const int ndim = PyArray_NDIM(a), type = PyArray_TYPE(a);
+  if (ndim == 0 || ndim > Axes::kMost || PyArray_SIZE(a) == 0 || !PyArray_IS_C_CONTIGUOUS(a) || !PyArray_ISBEHAVED_RO(a) || (type != NPY_FLOAT && type != NPY_DOUBLE))
+    return nullptr;
+  npy_intp outer = 1, n = PyArray_SIZE(a), inner = 1;
+  std::array<npy_intp, Axes::kMost> shape;
+  int kept = 0;
+  int k = -1;
+  if (axis != Py_None) {
+    if (!PyLong_CheckExact(axis)) return nullptr;
+    const long at = PyLong_AsLong(axis);
+    if (at == -1 && PyErr_Occurred()) PyErr_Clear();
+    if (at < -ndim || at >= ndim) return nullptr;
+    k = static_cast<int>(at < 0 ? at + ndim : at);
+    n = PyArray_DIM(a, k);
+  }
+  for (int i = 0; i < ndim; ++i) {
+    if (k < 0 || i == k) {
+      if (keepdims) shape[static_cast<std::size_t>(kept++)] = 1;
+      continue;
+    }
+    (i < k ? outer : inner) *= PyArray_DIM(a, i);
+    shape[static_cast<std::size_t>(kept++)] = PyArray_DIM(a, i);
+  }
+  if (n - ddof <= 0) return nullptr;
+  const npy_intp freedom = squares ? 0 : n - ddof;
+  PyObject* made = PyArray_SimpleNew(kept, shape.data(), type);
+  if (!made) return nullptr;
+  auto* r = reinterpret_cast<PyArrayObject*>(made);
+  PyThreadState* const thread = PyArray_SIZE(a) <= kSmall ? nullptr : PyEval_SaveThread();
+  const bool fine = type == NPY_FLOAT ? vary(static_cast<const float*>(PyArray_DATA(a)), outer, n, inner, freedom, root, static_cast<float*>(PyArray_DATA(r)))
+                                      : vary(static_cast<const double*>(PyArray_DATA(a)), outer, n, inner, freedom, root, static_cast<double*>(PyArray_DATA(r)));
+  if (thread) PyEval_RestoreThread(thread);
+  if (fine) return PyArray_Return(r);
+  Py_DECREF(made);
+  return nullptr;
+}
+
+enum Which { kSum, kMean, kMax, kMin, kAny, kAll, kStd, kVar, kWhichCount };
+
+// The call `args` of a method, or of a function with the array first.
+PyObject* quick(Which which, PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  if (!PyArray_CheckExact(self) || count > 1) return nullptr;
+  auto* a = reinterpret_cast<PyArrayObject*>(self);
+  PyObject* axis = count ? args[0] : Py_None;
+  bool keepdims = false;
+  npy_intp ddof = 0;
+  for (Py_ssize_t i = 0; names && i < PyTuple_GET_SIZE(names); ++i) {
+    PyObject *name = PyTuple_GET_ITEM(names, i), *value = args[count + i];
+    if (!count && PyUnicode_CompareWithASCIIString(name, "axis") == 0) {
+      axis = value;
+    } else if (PyUnicode_CompareWithASCIIString(name, "keepdims") == 0 && PyBool_Check(value)) {
+      keepdims = value == Py_True;
+    } else if (which >= kStd && PyUnicode_CompareWithASCIIString(name, "ddof") == 0 && PyLong_CheckExact(value)) {
+      ddof = PyLong_AsSsize_t(value);
+      if (ddof == -1 && PyErr_Occurred()) PyErr_Clear();
+      if (ddof < 0) return nullptr;
+    } else {
+      return nullptr;
+    }
+  }
+  const int type = PyArray_TYPE(a);
+  switch (which) {
+    case kSum: return reduce(g_ufuncs[0], a, axis, Py_None, keepdims);
+    case kMean: return mean_of(a, axis, keepdims);
+    case kMax: return reduce(g_ufuncs[2], a, axis, Py_None, keepdims);
+    case kMin: return reduce(g_ufuncs[3], a, axis, Py_None, keepdims);
+    case kAny: return type == NPY_BOOL ? reduce(g_ufuncs[4], a, axis, Py_None, keepdims) : nullptr;
+    case kAll: return type == NPY_BOOL ? reduce(g_ufuncs[5], a, axis, Py_None, keepdims) : nullptr;
+    case kStd: return variance_of(a, axis, keepdims, ddof, true);
+    case kVar: return variance_of(a, axis, keepdims, ddof, false);
+    default: return nullptr;
+  }
+}
+
+template <int I>
+PyObject* method(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names);
+
+Method g_methods[kWhichCount] = {{"sum", &method<kSum>}, {"mean", &method<kMean>}, {"max", &method<kMax>}, {"min", &method<kMin>},
+                                 {"any", &method<kAny>}, {"all", &method<kAll>},   {"std", &method<kStd>}, {"var", &method<kVar>}};
+
+template <int I>
+PyObject* method(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  if (waiting() && !settle_all()) return nullptr;
+  PyObject* made = quick(static_cast<Which>(I), self, args, count, names);
+  if (made) ++g_reduced;
+  if (made || PyErr_Occurred()) return made;
+  return g_methods[I].pass_on(self, args, count, names);
+}
+
+template <int I>
+PyObject* function(PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  return count ? quick(static_cast<Which>(I), args[0], args + 1, count - 1, names) : nullptr;
+}
+
+const QuickEntry kEntries[] = {{"sum", &function<kSum>}, {"mean", &function<kMean>}, {"max", &function<kMax>}, {"amax", &function<kMax>}, {"min", &function<kMin>},
+                               {"amin", &function<kMin>}, {"any", &function<kAny>}, {"all", &function<kAll>}, {"std", &function<kStd>}, {"var", &function<kVar>}};
+
 PyMethodDef g_method = {"reduce", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(&reduce_method)),
                         METH_FASTCALL | METH_KEYWORDS, nullptr};
 
@@ -655,7 +915,10 @@ void take_reductions() {
   const std::array<std::pair<const char*, Kind>, 6> names{{{"add", Kind::add}, {"multiply", Kind::multiply}, {"maximum", Kind::maximum},
                                                           {"minimum", Kind::minimum}, {"logical_or", Kind::any}, {"logical_and", Kind::all}}};
   if (!g_reduce)
-    for (std::size_t i = 0; i < names.size(); ++i) g_kinds[i] = {py::object(umath.attr(names[i].first)).release().ptr(), names[i].second};
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      g_ufuncs[i] = py::object(umath.attr(names[i].first)).release().ptr();
+      g_kinds[i] = {g_ufuncs[i], names[i].second};
+    }
   PyObject* dict = PyUFunc_Type.tp_dict;
   PyObject* original = PyDict_GetItemString(dict, "reduce");
   if (!original) throw std::runtime_error("turbonum: ufunc.reduce is missing");
@@ -668,6 +931,7 @@ void take_reductions() {
   }
   PyType_Modified(&PyUFunc_Type);
   Py_XDECREF(std::exchange(g_reduce, original));
+  for (Method& m : g_methods) m.take(&PyArray_Type);
   g_taken = true;
 }
 
@@ -675,6 +939,7 @@ void give_back_reductions() {
   if (!g_taken) return;
   if (PyDict_SetItemString(PyUFunc_Type.tp_dict, "reduce", g_reduce) < 0) throw py::error_already_set();
   PyType_Modified(&PyUFunc_Type);
+  for (Method& m : g_methods) m.give_back(&PyArray_Type);
   g_taken = false;
 }
 
@@ -685,8 +950,11 @@ int import_ufuncs() {
 
 }  // namespace
 
+PyObject* root_of_squares(PyArrayObject* a, PyObject* axis) { return variance_of(a, axis, false, 0, true, true); }
+
 void add_reduce(py::module_& m) {
   if (import_ufuncs() != 0) throw py::error_already_set();
+  add_quick(kEntries);
   m.def("take_reductions", &take_reductions);
   m.def("give_back_reductions", &give_back_reductions);
   m.def("reductions", [] { return g_reduced; });

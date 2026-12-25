@@ -228,6 +228,110 @@ PyObject* get_places(PyArrayObject* a, PyArrayObject* index) {
   return nullptr;  // numpy names the place that is outside
 }
 
+// a[i, j]: as many arrays of places of one shape as `a` has axes. The places are
+// checked and counted out in blocks. False if one is outside.
+template <class F>
+bool each_place(PyArrayObject* a, PyObject* key, npy_intp lo, npy_intp hi, const F& f) {
+  constexpr npy_intp kBlock = 512;
+  npy_intp at[kBlock];
+  std::uint64_t bad = 0;
+  const auto axes = static_cast<int>(PyTuple_GET_SIZE(key));
+  for (npy_intp from = lo; from < hi && !bad; from += kBlock) {
+    const npy_intp some = std::min(kBlock, hi - from);
+    for (int k = 0; k < axes; ++k) {
+      const npy_intp* v = static_cast<const npy_intp*>(PyArray_DATA(reinterpret_cast<PyArrayObject*>(PyTuple_GET_ITEM(key, k)))) + from;
+      const npy_intp n = PyArray_DIM(a, k), step = PyArray_STRIDE(a, k);
+      for (npy_intp i = 0; i < some; ++i) {
+        const npy_intp p = v[i] + (v[i] < 0 ? n : 0);
+        bad |= static_cast<std::uint64_t>(p) >= static_cast<std::uint64_t>(n);
+        at[i] = (k ? at[i] : 0) + p * step;
+      }
+    }
+    if (!bad) f(from, some, at);
+  }
+  return !bad;
+}
+
+// The shape that all places have, or false if the key is of another kind.
+bool are_places(PyArrayObject* a, PyObject* key, npy_intp& n) {
+  const auto axes = PyTuple_GET_SIZE(key);
+  if (axes < 2 || axes != PyArray_NDIM(a) || !simple(a)) return false;
+  auto* first = reinterpret_cast<PyArrayObject*>(PyTuple_GET_ITEM(key, 0));
+  for (Py_ssize_t k = 0; k < axes; ++k) {
+    PyObject* o = PyTuple_GET_ITEM(key, k);
+    if (!PyArray_CheckExact(o)) return false;
+    auto* i = reinterpret_cast<PyArrayObject*>(o);
+    if (!PyArray_ISINTEGER(i) || !PyArray_ISSIGNED(i) || PyArray_ITEMSIZE(i) != sizeof(npy_intp) || !PyArray_IS_C_CONTIGUOUS(i) || !PyArray_ISBEHAVED_RO(i) || PyArray_NDIM(i) < 1 ||
+        PyArray_NDIM(i) != PyArray_NDIM(first) || !PyArray_CompareLists(PyArray_DIMS(i), PyArray_DIMS(first), PyArray_NDIM(i)))
+      return false;
+  }
+  n = PyArray_SIZE(first);
+  return n > 0 && PyArray_SIZE(a) > 0;
+}
+
+PyObject* get_pairs(PyArrayObject* a, PyObject* key) {
+  npy_intp n = 0;
+  if (!are_places(a, key, n)) return nullptr;
+  auto* first = reinterpret_cast<PyArrayObject*>(PyTuple_GET_ITEM(key, 0));
+  const npy_intp size = PyArray_ITEMSIZE(a);
+  if (!by_size(size, [](auto) {})) return nullptr;
+  PyArray_Descr* d = PyArray_DESCR(a);
+  Py_INCREF(d);
+  PyObject* made = PyArray_NewFromDescr(&PyArray_Type, d, PyArray_NDIM(first), PyArray_DIMS(first), nullptr, nullptr, 0, nullptr);
+  if (!made) return nullptr;
+  const char* from = PyArray_BYTES(a);
+  char* out = PyArray_BYTES(reinterpret_cast<PyArrayObject*>(made));
+  std::atomic<bool> good{true};
+  const auto part = [&](npy_intp lo, npy_intp hi) {
+    by_size(size, [&](auto kind) {
+      using T = decltype(kind);
+      if (!each_place(a, key, lo, hi, [&](npy_intp at, npy_intp some, const npy_intp* places) {
+            for (npy_intp i = 0; i < some; ++i) std::memcpy(out + (at + i) * static_cast<npy_intp>(sizeof(T)), from + places[i], sizeof(T));
+          }))
+        good = false;
+    });
+  };
+  if (n < kLeast) {
+    part(0, n);
+  } else {
+    const npy_intp pieces = share(2 * n, n * size);
+    Py_BEGIN_ALLOW_THREADS
+    run(static_cast<int>(pieces), [&](int t) { part(n * t / pieces, n * (t + 1) / pieces); });
+    Py_END_ALLOW_THREADS
+  }
+  if (good) return made;
+  Py_DECREF(made);
+  return nullptr;
+}
+
+// a[i, j] = value, one after the other: the last one stays. 1 if done, 0 for numpy.
+int set_pairs(PyArrayObject* a, PyObject* key, PyObject* value) {
+  npy_intp n = 0;
+  if (!PyArray_CheckExact(value) || !are_places(a, key, n) || !PyArray_ISBEHAVED(a) || (PyArray_FLAGS(a) & kWarnOnWrite)) return 0;
+  auto* v = reinterpret_cast<PyArrayObject*>(value);
+  auto* first = reinterpret_cast<PyArrayObject*>(PyTuple_GET_ITEM(key, 0));
+  if (PyArray_TYPE(v) != PyArray_TYPE(a) || PyArray_ITEMSIZE(v) != PyArray_ITEMSIZE(a) || !PyArray_IS_C_CONTIGUOUS(v) || !PyArray_ISBEHAVED_RO(v) || PyArray_NDIM(v) != PyArray_NDIM(first) ||
+      !PyArray_CompareLists(PyArray_DIMS(v), PyArray_DIMS(first), PyArray_NDIM(v)) || PyArray_TYPE(a) == NPY_DATETIME || PyArray_TYPE(a) == NPY_TIMEDELTA)
+    return 0;
+  const char *lo = PyArray_BYTES(a), *hi = lo;
+  for (int k = 0; k < PyArray_NDIM(a); ++k) (PyArray_STRIDE(a, k) < 0 ? lo : hi) += (PyArray_DIM(a, k) - 1) * PyArray_STRIDE(a, k);
+  hi += PyArray_ITEMSIZE(a);
+  const auto touches = [&](PyArrayObject* o) { return PyArray_BYTES(o) < hi && lo < PyArray_BYTES(o) + PyArray_NBYTES(o); };
+  if (touches(v)) return 0;
+  for (Py_ssize_t k = 0; k < PyTuple_GET_SIZE(key); ++k)
+    if (touches(reinterpret_cast<PyArrayObject*>(PyTuple_GET_ITEM(key, k)))) return 0;
+  // Numpy checks all places before it writes.
+  if (!each_place(a, key, 0, n, [](npy_intp, npy_intp, const npy_intp*) {})) return 0;
+  char* to = PyArray_BYTES(a);
+  const char* from = PyArray_BYTES(v);
+  return by_size(PyArray_ITEMSIZE(a), [&](auto kind) {
+    using T = decltype(kind);
+    each_place(a, key, 0, n, [&](npy_intp at, npy_intp some, const npy_intp* places) {
+      for (npy_intp i = 0; i < some; ++i) std::memcpy(to + places[i], from + (at + i) * static_cast<npy_intp>(sizeof(T)), sizeof(T));
+    });
+  });
+}
+
 template <class T>
 void fill(char* a, const std::uint8_t* m, npy_intp n, const char* value) {
   T v;
@@ -301,6 +405,9 @@ PyObject* get(PyObject* self, PyObject* key) {
     PyObject* found = PyArray_TYPE(k) == NPY_BOOL ? get_mask(a, k) : PyArray_ISINTEGER(k) ? get_places(a, k) : nullptr;
     if (found) ++g_found;
     if (found || PyErr_Occurred()) return found;
+  } else if (PyTuple_CheckExact(key) && PyArray_CheckExact(self) && PyTuple_GET_SIZE(key) > 1 && PyArray_CheckExact(PyTuple_GET_ITEM(key, 0))) {
+    PyObject* found = get_pairs(reinterpret_cast<PyArrayObject*>(self), key);
+    if (found || PyErr_Occurred()) return found;
   }
   return g_get(self, key);
 }
@@ -339,6 +446,11 @@ int set(PyObject* self, PyObject* key, PyObject* value) {
     return 0;
   }
   if (value) {
+    if (PyTuple_CheckExact(key) && PyArray_CheckExact(self) && PyTuple_GET_SIZE(key) > 1 && PyArray_CheckExact(PyTuple_GET_ITEM(key, 0)) &&
+        set_pairs(reinterpret_cast<PyArrayObject*>(self), key, value)) {
+      ++g_found;
+      return 0;
+    }
     if (PyArrayObject* k = large(self, key); k && PyArray_TYPE(k) == NPY_BOOL) {
       const int done = set_mask(reinterpret_cast<PyArrayObject*>(self), k, value);
       if (done > 0) ++g_found;

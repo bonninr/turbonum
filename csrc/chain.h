@@ -21,6 +21,11 @@ struct Call {  // of a ufunc with one result, that has a loop for these types
   void* data;
 };
 
+// Lines of an operand one after the other, in the type that the loop reads.
+using Gather = void (*)(const char* in, npy_intp outer, npy_intp rows, npy_intp step, npy_intp n, char* out);
+// nullptr for a conversion that may lose something.
+Gather gather_of(int from, int to);
+
 // The result of a call that is part of a chain. nullptr without an error: the
 // call stands alone, and everything held back has to be settled before it.
 PyObject* chained(const Call& call);
