@@ -54,6 +54,37 @@ inline void stream(void* to, const void* from, std::size_t bytes) {
 #endif
 }
 
+// memcpy for parts of a few pages. There the C library may use the processor's
+// own instruction for copies, which takes ten times as long on some AMD
+// processors if the two places are a few bytes from being aligned alike.
+inline void copy_bytes(void* to, const void* from, std::size_t bytes) {
+#ifdef TURBO_STREAM
+  constexpr std::size_t kFew = 2048, kMany = std::size_t{1} << 20;
+  const auto apart = reinterpret_cast<std::uintptr_t>(to) - reinterpret_cast<std::uintptr_t>(from);
+  if (bytes >= kFew && bytes < kMany && apart % 32) {
+    auto* t = static_cast<char*>(to);
+    const auto* f = static_cast<const char*>(from);
+    const std::size_t head = to_line(t);
+    for (std::size_t i = 0; i < kCacheLine; i += 16) _mm_storeu_si128(reinterpret_cast<__m128i*>(t + i), _mm_loadu_si128(reinterpret_cast<const __m128i*>(f + i)));
+    t += head;
+    f += head;
+    bytes -= head;
+    for (; bytes >= kCacheLine; bytes -= kCacheLine, t += kCacheLine, f += kCacheLine) {
+      const auto* v = reinterpret_cast<const __m128i*>(f);
+      const __m128i a = _mm_loadu_si128(v), b = _mm_loadu_si128(v + 1), c = _mm_loadu_si128(v + 2), d = _mm_loadu_si128(v + 3);
+      auto* o = reinterpret_cast<__m128i*>(t);
+      _mm_store_si128(o, a);
+      _mm_store_si128(o + 1, b);
+      _mm_store_si128(o + 2, c);
+      _mm_store_si128(o + 3, d);
+    }
+    std::memcpy(t, f, bytes);
+    return;
+  }
+#endif
+  std::memcpy(to, from, bytes);
+}
+
 // Before other threads may read what was written.
 inline void stream_end() {
 #ifdef TURBO_STREAM

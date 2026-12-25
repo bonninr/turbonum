@@ -443,3 +443,16 @@ def test_running_lines(kind):
             x.ravel()[r.integers(0, x.size, len(special))] = special
             for call in (np.cumsum, np.cumprod, lambda a: np.cumsum(a, axis=-1), lambda a: a.cumprod(axis=-1), lambda a: np.maximum.accumulate(a, axis=-1), lambda a: a.cumsum(0)):
                 both(call, [x], (shape, special))
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_sliding_sums(seed):
+    r = np.random.default_rng(seed)
+    for _ in range(25):
+        n, m = int(r.integers(70_000, 300_000)), int(r.choice([1, 2, 3, 10, 11, 12, 13, 64, 101, 500, 1024]))
+        kind, other = r.choice(["f8", "f4"]), r.choice(["f8", "f4", "i4", "c8"]) if r.random() < 0.2 else None
+        x, y = lay(r, [n], kind, int(r.integers(3))), lay(r, [m], other or kind, int(r.integers(3)))
+        for mode in ("valid", "same", "full"):
+            for f in (np.convolve, np.correlate):
+                both(lambda a, b: f(a, b, mode), [x, y], (n, m, kind, other, mode, f.__name__))
+                both(lambda a, b: f(b, a, mode), [x, y], (m, n, kind, other, mode, f.__name__))

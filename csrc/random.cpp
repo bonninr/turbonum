@@ -28,6 +28,7 @@
 #include "loop.h"
 #include "method.h"
 #include "pool.h"
+#include "stream.h"
 #include "ziggurat.h"
 
 namespace turbo {
@@ -149,7 +150,7 @@ Pcg fill(Pcg from, i64 n, T* out, const Make& make) {
     const i64 used = last < 0 ? now : last + 1;
     run(static_cast<int>(used), [&](int t) {
       const auto k = static_cast<std::size_t>(t);
-      std::copy_n(all[k].value.get() + skip[k], std::min(to[k + 1], n) - to[k], out + to[k]);
+      copy_bytes(out + to[k], all[k].value.get() + skip[k], static_cast<std::size_t>(std::min(to[k + 1], n) - to[k]) * sizeof(*out));
     });
     if (last >= 0) {  // where the generator stands after the value that completes it
       const auto k = static_cast<std::size_t>(last);
@@ -337,7 +338,7 @@ void twist(Twister& g, i64 n, T* out, double each, const Read& read) {
     for (; end < pieces && to[static_cast<std::size_t>(end)] < n; ++end) to[static_cast<std::size_t>(end) + 1] = to[static_cast<std::size_t>(end)] + parts[static_cast<std::size_t>(end)].count;
     run(static_cast<int>(end), [&](int t) {
       const auto k = static_cast<std::size_t>(t);
-      std::copy_n(parts[k].value.data(), std::min(to[k + 1], n) - to[k], out + to[k]);
+      copy_bytes(out + to[k], parts[k].value.data(), static_cast<std::size_t>(std::min(to[k + 1], n) - to[k]) * sizeof(T));
     });
     done = to[static_cast<std::size_t>(end)];
     if (done >= n) {

@@ -17,6 +17,9 @@ from . import _core, split
 MIN_LONG = 1 << 16    # items of a line for a kernel
 MIN_BYTES = 1 << 20   # of a line, where numpy has a fast loop too
 MIN_PLACES = 1 << 19  # items to look through for those that are not zero
+MIN_WORK = 1 << 21    # products of a sliding sum
+MOST_SLID = 8192      # items that slide along; longer sums are cut by BLAS itself
+MIN_ROLLED = 1 << 10  # bytes; numpy takes some 10 us for a call
 MIN_ITEMS = 1 << 17   # of an array, before its rows are shared out
 _TYPES = {np.dtype(c).num for c in "dfilqILQ"}  # C types: 'l' and 'q' may be the same size
 _BOOL = np.dtype(bool).num
@@ -322,6 +325,43 @@ def interp(original, x, xp, fp, left=None, right=None, period=None):
     return None if found is None else found.reshape(x.shape)
 
 
+def _slid(a, v, mode):
+    """np.correlate of a long `a` and a short real `v`: each value is a dot
+    product of its own, so stretches of the result are made side by side."""
+    n, m = len(a), len(v)
+    if not a.ndim == v.ndim == 1 or a.dtype != v.dtype or a.dtype.char not in "fd" or mode not in ("valid", "same", "full"):
+        return None
+    if not 1 < m <= MOST_SLID or n < 4 * m or n * (m + 4) < MIN_WORK or _core.threads() < 2 or split.in_worker():
+        return None
+    slide = np.correlate if type(np.correlate) is not _core.Routed else np.correlate.__wrapped__
+    left, right = {"valid": (0, 0), "same": (m // 2, m - m // 2 - 1), "full": (m - 1, m - 1)}[mode]
+    out = np.empty(left + n - m + 1 + right, a.dtype)
+    middle = out[left : left + n - m + 1]
+
+    def part(lo, hi):
+        middle[lo:hi] = slide(a[lo : hi + m - 1], v, "valid")
+
+    if split.pieces(part, split.bounds(len(middle), n * (m + 4) // (MIN_WORK // 4))) is None:
+        return None
+    if left:
+        out[:left] = slide(a[: 2 * m], v, mode)[:left]
+    if right:
+        out[-right:] = slide(a[-2 * m :], v, mode)[-right:]
+    return out
+
+
+def correlate(original, a, v, mode="valid"):
+    return _slid(a, v, mode) if _plain(a) and _plain(v) and len(v) <= len(a) else None
+
+
+def convolve(original, a, v, mode="full"):
+    if not (_plain(a) and _plain(v) and a.ndim == v.ndim == 1):
+        return None
+    if len(v) > len(a):
+        a, v = v, a
+    return _slid(a, v[::-1], mode)
+
+
 def searchsorted(original, a, v, side="left", sorter=None):
     if not _plain(a) or not _plain(v) or a.dtype != v.dtype or a.ndim != 1 or v.size < MIN_ITEMS:
         return None
@@ -336,7 +376,7 @@ def searchsorted(original, a, v, side="left", sorter=None):
 
 
 def roll(original, a, shift, axis=None):
-    if type(a) is not np.ndarray or not a.flags.c_contiguous or a.nbytes < MIN_BYTES // 4:
+    if type(a) is not np.ndarray or not a.flags.c_contiguous or a.nbytes < MIN_ROLLED:
         return None
     if axis is None:
         if type(shift) is not int:

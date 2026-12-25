@@ -85,7 +85,7 @@ void copy_lines(char* to, const char* from, npy_intp lines, npy_intp n, const Wa
   const npy_intp ts = w.to[0], fs = w.from[0], tl = w.axes > 1 ? w.to[1] : 0, fl = w.axes > 1 ? w.from[1] : 0;
   constexpr npy_intp kSize = sizeof(T);
   if (ts == kSize && fs == kSize) {
-    for (npy_intp l = 0; l < lines; ++l) std::memcpy(to + l * tl, from + l * fl, static_cast<std::size_t>(n * kSize));
+    for (npy_intp l = 0; l < lines; ++l) copy_bytes(to + l * tl, from + l * fl, static_cast<std::size_t>(n * kSize));
     return;
   }
   // In tiles: where one side walks along lines, the other one jumps.
@@ -286,7 +286,7 @@ bool fill_with(const py::array& to, const py::handle& value) {
 
 bool copy_all(PyArrayObject* to, PyArrayObject* from) {
   const npy_intp bytes = PyArray_NBYTES(from);
-  if (bytes < kLeastCopy || threads() < 2 || is_inline() || !plain(from) || PyArray_TYPE(to) != PyArray_TYPE(from) || PyArray_ITEMSIZE(to) != PyArray_ITEMSIZE(from) ||
+  if (bytes < kLeastCopy || !plain(from) || PyArray_TYPE(to) != PyArray_TYPE(from) || PyArray_ITEMSIZE(to) != PyArray_ITEMSIZE(from) ||
       !PyArray_ISBEHAVED(to) || !PyArray_ISALIGNED(from) || !PyArray_ISNOTSWAPPED(from) || PyArray_NDIM(to) != PyArray_NDIM(from) ||
       !PyArray_CompareLists(PyArray_DIMS(to), PyArray_DIMS(from), PyArray_NDIM(to)))
     return false;

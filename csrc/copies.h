@@ -3,7 +3,7 @@
 
 namespace turbo {
 
-constexpr npy_intp kLeastCopy = 1 << 19;  // bytes that are worth it
+constexpr npy_intp kLeastCopy = 1 << 14;  // bytes; fewer are numpy's to copy
 
 // Copies the items of one array to another of the same shape and type. False if
 // that is numpy's to do: few bytes, items with references, memory in common.

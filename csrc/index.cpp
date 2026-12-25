@@ -20,6 +20,7 @@
 #include "copies.h"
 #include "loop.h"
 #include "pool.h"
+#include "stream.h"
 
 namespace py = pybind11;
 
@@ -154,7 +155,7 @@ PyObject* get_mask(PyArrayObject* a, PyArrayObject* mask) {
       }
       npy_intp end = i + 1;
       while (end < hi && m[end]) ++end;
-      std::memcpy(to, from + i * row, static_cast<std::size_t>((end - i) * row));
+      copy_bytes(to, from + i * row, static_cast<std::size_t>((end - i) * row));
       to += (end - i) * row;
       i = end;
     }

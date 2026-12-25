@@ -75,7 +75,8 @@ def _routed(original, fast):
         return None if found is kernels.DONE else found
 
     at = 1 if fast is kernels.searchsorted else 0  # the argument whose size counts
-    return Routed(original, large, at, kernels.MIN_LONG, fast is kernels.sort)
+    least = 1 << 8 if fast is kernels.roll else kernels.MIN_LONG
+    return Routed(original, large, at, least, fast is kernels.sort)
 
 
 FUNCTIONS = {
@@ -98,6 +99,8 @@ FUNCTIONS = {
     "lexsort": kernels.lexsort,
     "concatenate": kernels.concatenate,
     "copyto": kernels.copyto,
+    "correlate": kernels.correlate,
+    "convolve": kernels.convolve,
 }
 # Where numpy's own functions look for these.
 _ALSO = {

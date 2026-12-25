@@ -28,6 +28,7 @@
 #include "method.h"
 #include "pool.h"
 #include "raised.h"
+#include "stream.h"
 
 namespace py = pybind11;
 
@@ -150,7 +151,7 @@ PyObject* converted(PyArrayObject* a, PyArray_Descr* to) {
   run(static_cast<int>(pieces), [&](int t) {
     const npy_intp lo = n * t / pieces & ~npy_intp{63}, hi = t + 1 == pieces ? n : n * (t + 1) / pieces & ~npy_intp{63};
     watched(raised, [&] {
-      if (from_type == to_type) std::memcpy(out + lo * out_size, in + lo * in_size, static_cast<std::size_t>((hi - lo) * in_size));
+      if (from_type == to_type) copy_bytes(out + lo * out_size, in + lo * in_size, static_cast<std::size_t>((hi - lo) * in_size));
       else job(in + lo * in_size, out + lo * out_size, hi - lo);
     });
   });
@@ -540,7 +541,7 @@ py::object rolled(const py::object& array, const std::vector<npy_intp>& shifts, 
       const npy_intp stop = std::min(line, end - row * line);
       while (here < stop) {
         const npy_intp until = here < head ? std::min(head, stop) : stop;
-        std::memcpy(out + row * line + here, in + from * line + (here < head ? here + line - head : here - head), static_cast<std::size_t>(until - here));
+        copy_bytes(out + row * line + here, in + from * line + (here < head ? here + line - head : here - head), static_cast<std::size_t>(until - here));
         here = until;
       }
       at = row * line + stop;
