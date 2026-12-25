@@ -1,0 +1,41 @@
+// Operations held back until the one that takes their result. Include after numpy's headers.
+#pragma once
+
+#include <array>
+
+#include "loop.h"
+
+namespace turbo {
+
+struct Call {  // of a ufunc with one result, that has a loop for these types
+  PyUFuncObject* ufunc;
+  PyObject* const* args;
+  int nin;
+  PyObject* out;  // or nullptr
+  int ndim;
+  const npy_intp* shape;
+  npy_intp total;
+  const std::array<int, kMaxArgs>& given;  // types of the inputs
+  const std::array<int, kMaxArgs>& types;  // of the loop
+  const Loop* loop;
+  void* data;
+};
+
+// The result of a call that is part of a chain. nullptr without an error: the
+// call stands alone, and everything held back has to be settled before it.
+PyObject* chained(const Call& call);
+
+// Whether anything is held back in this thread; to compute it now, or one array of it.
+bool waiting();
+npy_intp least_chain();  // fewest elements
+bool settle_all();  // false with an error set
+bool settle(PyObject* array);
+
+// A number as an array without axes, of the type that the loop reads.
+PyObject* as_array(PyObject* number, int given, int wanted);
+bool apart(PyArrayObject* in, PyArrayObject* out);
+bool no_overlap(PyArrayObject* a);
+// Whether calls of a ufunc come to turbonum.
+bool is_taken(PyObject* ufunc);
+
+}  // namespace turbo

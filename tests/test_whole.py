@@ -317,7 +317,9 @@ def _roll(r, x, share):
 def test_any_method(seed, make):
     r = np.random.default_rng(seed)
     taken = _core.indexed() + _core.methods_taken()
-    for _ in range(20):
+    for i in range(80):
+        if i >= 20 and _core.indexed() + _core.methods_taken() > taken:
+            break
         x = lay(r, _shape(r, 18, 21) if make in (_astype, _along, _roll) else _shape(r, 12, 18), r.choice(list(KINDS) + ["f", "d", "B", "i"] * 2))
         what, call = make(r, x, r.choice([0, 0.001, 0.03, 0.5, 0.97, 1]))
         with np.errstate(all=r.choice(["warn", "ignore", "raise"], p=[0.7, 0.2, 0.1])):

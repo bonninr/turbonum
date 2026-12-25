@@ -1,0 +1,88 @@
+"""Random numbers and the state of the generator after them, as in numpy."""
+import numpy as np
+import pytest
+
+import turbonum
+from turbonum import _core
+
+SIZES = [1 << 14, 16_385, 100_003, (300, 777), (3, 7, 5_000), 700_001]
+DRAWS = {
+    "random": lambda g, n: g.random(n),
+    "random_f4": lambda g, n: g.random(n, np.float32),
+    "uniform": lambda g, n: g.uniform(-3, 2.5, n),
+    "uniform_names": lambda g, n: g.uniform(size=n, high=5),
+    "standard_normal": lambda g, n: g.standard_normal(n),
+    "normal": lambda g, n: g.normal(5, 0.1, n),
+    "normal_names": lambda g, n: g.normal(size=n),
+    "normal_flat": lambda g, n: g.normal(1, 0, n),
+    "coins": lambda g, n: g.integers(0, 2, n),
+    "integers": lambda g, n: g.integers(1000, size=n),
+    "integers_end": lambda g, n: g.integers(-3, 3, n, endpoint=True),
+    "integers_i4": lambda g, n: g.integers(-3, 77, n, dtype=np.int32),
+    "integers_u1": lambda g, n: g.integers(0, 77, n, dtype=np.uint8),
+    "integers_thrown": lambda g, n: g.integers(0, 3_000_000_000, n),
+    "integers_wide": lambda g, n: g.integers(0, 1 << 40, n),
+    "integers_none": lambda g, n: g.integers(5, 5, n),
+    "scale_below": lambda g, n: g.normal(0, -1, n),
+    "scales": lambda g, n: g.normal(0, [1.0], n),
+}
+
+
+def run(draw, seed, size, half, kind=np.random.PCG64):
+    g = np.random.Generator(kind(seed))
+    if half:
+        g.integers(0, 9, 3)  # half of a draw stays for the next
+    try:
+        found = draw(g, size)
+    except Exception as error:
+        return type(error), str(error), g.bit_generator.state
+    return found.dtype, found.shape, found.flags.owndata, found.tobytes(), g.bit_generator.state, g.standard_normal(5).tobytes()
+
+
+@pytest.mark.parametrize("name", DRAWS)
+def test_draws(name):
+    for seed in range(4):
+        for size in SIZES:
+            for half in (False, True):
+                want = run(DRAWS[name], seed, size, half)
+                turbonum.install()
+                try:
+                    assert run(DRAWS[name], seed, size, half) == want, (seed, size, half)
+                finally:
+                    turbonum.uninstall()
+
+
+def test_other_generators():
+    for kind in (np.random.MT19937, np.random.PCG64DXSM, np.random.Philox):
+        want = run(DRAWS["normal"], 1, 50_000, False, kind)[3]
+        turbonum.install()
+        try:
+            assert run(DRAWS["normal"], 1, 50_000, False, kind)[3] == want
+        finally:
+            turbonum.uninstall()
+
+
+def test_many_seeds():
+    # Where a piece starts in the middle of a value is a matter of luck.
+    for seed in range(60):
+        want = np.random.default_rng(seed).standard_normal(150_000).tobytes()
+        turbonum.install()
+        try:
+            assert np.random.default_rng(seed).standard_normal(150_000).tobytes() == want, seed
+        finally:
+            turbonum.uninstall()
+
+
+@pytest.mark.skipif(_core.threads() < 2, reason="one thread")
+def test_interpolation_in_order():
+    r = np.random.default_rng(0)
+    for m in (2, 3, 100, 50_000, 300_000):
+        at, height = np.sort(np.round(r.normal(0, 100, m), 2)), r.normal(0, 1, m)
+        x = np.sort(np.concatenate([r.normal(0, 130, 200_000), r.choice(at, 1000), [np.inf, -np.inf]]))
+        for ends in ({}, {"left": -7.0, "right": np.nan}):
+            want = np.interp(x, at, height, **ends)
+            turbonum.install()
+            try:
+                assert np.interp(x, at, height, **ends).tobytes() == want.tobytes(), m
+            finally:
+                turbonum.uninstall()

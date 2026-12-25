@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "chain.h"
 #include "loop.h"
 #include "pool.h"
 #include "raised.h"
@@ -613,6 +614,7 @@ npy_intp g_reduced = 0;
 
 PyObject* reduce_method(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
   const Py_ssize_t named = names ? PyTuple_GET_SIZE(names) : 0;
+  if (waiting() && !settle_all()) return nullptr;
   if (count >= 1 && count + named <= 7 && PyArray_CheckExact(args[0]) && PyArray_SIZE(reinterpret_cast<PyArrayObject*>(args[0])) >= 256) {
     PyObject* all[7] = {args[0], nullptr, Py_None, Py_None, Py_False, nullptr, Py_True};
     static const char* const kNames[7] = {"array", "axis", "dtype", "out", "keepdims", "initial", "where"};

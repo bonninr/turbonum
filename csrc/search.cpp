@@ -195,6 +195,36 @@ inline double add_product(double a, double b, double c) {
 template <bool kOnce>
 bool interpolate(const double* at, const double* value, i64 m, const double* x, i64 n, double low, double high, double* out) {
   if (m < 2 || m >= i64{1} << 31 || !in_order(at, m)) return false;
+  if (m <= 16 * n && in_order(x, n)) {  // both walk forward together
+    const double first = at[0], last = at[m - 1];
+    const bool past = worth_streaming(static_cast<std::size_t>(n + m) * 2 * sizeof(double));
+    run_ranges(pieces_for(n), n, [&](int, i64 lo, i64 hi) {
+      i64 j = std::max<i64>(std::upper_bound(at, at + m, x[lo]) - at, 1) - 1;  // the last point not above x
+      i64 known = -1;
+      double slope = 0;
+      write_blocks(out, lo, hi, past, [&](double* to, i64 i, i64 end) {
+        for (; i < end; ++i, ++to) {
+          const double v = x[i];
+          while (j + 1 < m && at[j + 1] <= v) ++j;
+          if (v < first || v > last) {
+            *to = v < first ? low : high;
+          } else if (j + 1 == m || v == at[j]) {
+            *to = value[j];
+          } else {
+            if (known != j) slope = (value[j + 1] - value[j]) / (at[j + 1] - at[j]);
+            known = j;
+            double y = add_product<kOnce>(slope, v - at[j], value[j]);
+            if (y != y) [[unlikely]] {
+              y = add_product<kOnce>(slope, v - at[j + 1], value[j + 1]);
+              if (y != y && value[j] == value[j + 1]) y = value[j];
+            }
+            *to = y;
+          }
+        }
+      });
+    });
+    return true;
+  }
   const Cells<double> cells(at, m);
   const i64 span = static_cast<i64>(std::bit_ceil(static_cast<u64>(cells.most_items()) + 1)) - 1;
   // All that a lookup needs in one line of the cache.

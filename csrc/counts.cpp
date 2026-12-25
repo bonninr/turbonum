@@ -143,6 +143,7 @@ py::object count_small(const py::array& a, npy_intp least) {
           for (npy_intp seen = top; seen < h && !top.compare_exchange_weak(seen, h);) {
           }
         });
+        if (2 * (top + 1) > kMost) outside = true;  // two tables have to fit
         if (outside) return;
         const npy_intp bins = top + 1;
         // Two tables in turn: the same number twice in a row does not wait for itself.
@@ -157,7 +158,7 @@ py::object count_small(const py::array& a, npy_intp least) {
       }
     });
   }
-  if (!known || outside || 2 * (top + 1) > kMost) return py::none();
+  if (!known || outside) return py::none();
   const npy_intp bins = top + 1;
   py::array out = counts_array(std::max(bins, least));
   auto* to = static_cast<npy_intp*>(PyArray_DATA(raw(out)));

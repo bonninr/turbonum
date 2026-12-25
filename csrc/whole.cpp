@@ -27,6 +27,7 @@
 #include <mutex>
 #include <vector>
 
+#include "chain.h"
 #include "loop.h"
 #include "pool.h"
 #include "raised.h"
@@ -151,7 +152,8 @@ const Resolved& resolve(Whole& w, const std::array<int, kMaxArgs>& given) {
   return w.known.back();
 }
 
-// A number as an array without axes, of the type that the loop reads.
+}  // namespace
+
 PyObject* as_array(PyObject* o, int given, int wanted) {
   if (given < kWeakInt && !PyBool_Check(o)) return PyArray_FromScalar(o, nullptr);
   if (given == kWeakFloat && (wanted == NPY_FLOAT || wanted == NPY_CFLOAT)) {
@@ -165,6 +167,8 @@ PyObject* as_array(PyObject* o, int given, int wanted) {
   return Py_NewRef(a.o);
 }
 
+namespace {
+
 // From the first byte of an array to the one after its last.
 std::pair<const char*, const char*> extent(PyArrayObject* a) {
   const char *lo = PyArray_BYTES(a), *hi = lo + PyArray_ITEMSIZE(a);
@@ -174,6 +178,8 @@ std::pair<const char*, const char*> extent(PyArrayObject* a) {
   }
   return {lo, hi};
 }
+
+}  // namespace
 
 // Whether an element of `out` is written after, or as, the same element of `in` is read.
 bool apart(PyArrayObject* in, PyArrayObject* out) {
@@ -200,6 +206,8 @@ bool no_overlap(PyArrayObject* a) {
   }
   return true;
 }
+
+namespace {
 
 struct Iterators {  // one for each thread
   std::vector<NpyIter*> all;
@@ -264,12 +272,19 @@ PyObject* whole(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* nam
     shape[static_cast<std::size_t>(ndim - k)] = size;
     total *= size;
   }
-  if (total < w.least || threads() < 2 || is_inline()) return no(5);
+  const bool large = total >= w.least && threads() >= 2 && !is_inline();
+  if (!large && total < least_chain()) return no(5);
 
   std::array<int, kMaxArgs> given{};
   for (int i = 0; i < nin; ++i)
     if ((given[static_cast<std::size_t>(i)] = type_of(args[i])) < 0) return no(6);
   const Resolved r = resolve(w, given);
+  if (r.loop) {
+    PyObject* found = chained({w.ufunc, args, nin, out, ndim, shape.data(), total, given, r.types, r.loop, r.data});
+    if (found || PyErr_Occurred()) return found;
+  }
+  if (waiting() && !settle_all()) return no(18);
+  if (!large) return no(5);
   if (!r.loop || total < 2 * r.loop->grain.load(std::memory_order_relaxed)) return no(7);
   bool converts = false;
   for (int i = 0; i < nin; ++i) converts = converts || (PyArray_CheckExact(args[i]) && PyArray_NDIM(reinterpret_cast<PyArrayObject*>(args[i])) && !PyArray_EquivTypenums(given[static_cast<std::size_t>(i)], r.types[static_cast<std::size_t>(i)]));
@@ -399,6 +414,7 @@ PyObject* call(PyObject* self, PyObject* const* args, std::size_t flags, PyObjec
       if (found || PyErr_Occurred()) return found;
     }
   }
+  if (waiting() && !settle_all()) return nullptr;
   return w->original(self, args, flags, names);
 }
 
@@ -437,6 +453,8 @@ int import_ufuncs() {
 }
 
 }  // namespace
+
+bool is_taken(PyObject* ufunc) { return Py_IS_TYPE(ufunc, &PyUFunc_Type) && reinterpret_cast<PyUFuncObject*>(ufunc)->vectorcall == &call; }
 
 void add_whole(py::module_& m) {
   if (import_ufuncs() != 0) throw py::error_already_set();

@@ -9,11 +9,12 @@ listed in `install` go to numpy untouched.
 from __future__ import annotations
 
 import functools
+import opcode
 
 import numpy as np
 from numpy._core import _methods, umath
 
-from . import kernels, memory, split
+from . import kernels, memory, randoms, split
 from . import _core
 from ._core import Routed, give_back, parallelize, restore, set_threads, take_over, threads
 
@@ -100,11 +101,12 @@ def install(keep: int = memory.KEEP) -> None:
     if _undo:
         return
     _undo.append(memory.keep(keep))
+    chains = True
     for name, grain in UFUNCS.items():
         ufunc = getattr(umath, name)
         parallelize(ufunc, grain, name in _LIGHT)
         _undo.append(functools.partial(restore, ufunc))
-        take_over(ufunc, grain)
+        chains = take_over(ufunc, grain) and chains
         _undo.append(functools.partial(give_back, ufunc))
     _core.take_reductions()
     _undo.append(_core.give_back_reductions)
@@ -115,8 +117,13 @@ def install(keep: int = memory.KEEP) -> None:
     _undo.append(_core.give_back_indexing)
     _core.take_methods()
     _undo.append(_core.give_back_methods)
+    _core.take_generator(np.random.Generator, randoms.METHODS)
+    _undo.append(functools.partial(_core.give_back_generator, np.random.Generator))
     for name, fast in FUNCTIONS.items():
         _patch(np, name, fast)
+    if chains:  # results may be held back only if every operator is taken over
+        _core.set_instructions(opcode.opmap, getattr(opcode, "_inline_cache_entries", {}))
+        _undo.append(functools.partial(_core.set_instructions, {}, {}))
 
 
 def uninstall() -> None:

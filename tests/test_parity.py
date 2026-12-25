@@ -501,7 +501,7 @@ KERNELS = {
     **dict.fromkeys("nonzero nonzero_bool flatnonzero where_places".split(), "nonzero"),
     "where": "choose",
     "cumsum": "cumsum",
-    "bincount": "bincount",
+    "bincount": "count_small",
 }
 
 

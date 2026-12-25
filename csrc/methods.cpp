@@ -23,7 +23,9 @@
 #include <utility>
 #include <vector>
 
+#include "chain.h"
 #include "loop.h"
+#include "method.h"
 #include "pool.h"
 #include "raised.h"
 
@@ -39,53 +41,6 @@ npy_intp share(npy_intp bytes, npy_intp each) {
   if (threads() < 2 || is_inline()) return 1;
   return std::clamp<npy_intp>(bytes / each, 1, 3 * threads());
 }
-
-// A method of a type that ours stands in for.
-struct Method {
-  const char* name;
-  PyCFunctionFastWithKeywords ours;
-  PyObject* original = nullptr;
-  PyObject* descriptor = nullptr;
-  PyMethodDef def{};
-  bool taken = false;
-
-  void take(PyTypeObject* type) {
-    if (taken) return;
-    PyObject* now = PyDict_GetItemString(type->tp_dict, name);
-    if (!now) throw std::runtime_error(std::string("turbonum: no method ") + name);
-    if (!descriptor) {
-      def = {name, reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(ours)), METH_FASTCALL | METH_KEYWORDS, nullptr};
-      descriptor = PyDescr_NewMethod(type, &def);
-      if (!descriptor) throw py::error_already_set();
-    }
-    Py_INCREF(now);
-    Py_XDECREF(std::exchange(original, now));
-    put(type, descriptor);
-    taken = true;
-  }
-  void give_back(PyTypeObject* type) {
-    if (!taken) return;
-    put(type, original);
-    taken = false;
-  }
-  void put(PyTypeObject* type, PyObject* value) const {
-    if (PyDict_SetItemString(type->tp_dict, name, value) < 0) throw py::error_already_set();
-    PyType_Modified(type);
-  }
-  PyObject* pass_on(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) const {
-    const Py_ssize_t all = count + (names ? PyTuple_GET_SIZE(names) : 0);
-    PyObject* few[12];
-    std::vector<PyObject*> many;
-    PyObject** to = few;
-    if (all + 1 > 12) {
-      many.resize(static_cast<std::size_t>(all) + 1);
-      to = many.data();
-    }
-    to[0] = self;
-    std::copy(args, args + all, to + 1);
-    return PyObject_Vectorcall(original, to, static_cast<std::size_t>(count) + 1, names);
-  }
-};
 
 // Arguments by name or place into `to`; false if one does not belong.
 template <std::size_t N>
@@ -552,6 +507,21 @@ int import_ufuncs() {
   return 0;
 }
 
+// ---- methods that take a result which was held back ----
+
+// They go on to functions written in Python. What the operations before them
+// have to report belongs to the line of the program, so it is reported here.
+template <int I>
+PyObject* reduced(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names);
+
+Method g_reduced[] = {{"sum", &reduced<0>}, {"mean", &reduced<1>}, {"max", &reduced<2>}, {"min", &reduced<3>}, {"any", &reduced<4>}, {"all", &reduced<5>}};
+
+template <int I>
+PyObject* reduced(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  if (waiting() && !settle_all()) return nullptr;
+  return g_reduced[I].pass_on(self, args, count, names);
+}
+
 }  // namespace
 
 void add_methods(py::module_& m) {
@@ -566,12 +536,14 @@ void add_methods(py::module_& m) {
     g_argmin.take(&PyArray_Type);
     g_argmax.take(&PyArray_Type);
     g_accumulate.take(&PyUFunc_Type);
+    for (Method& method : g_reduced) method.take(&PyArray_Type);
   });
   m.def("give_back_methods", [] {
     g_astype.give_back(&PyArray_Type);
     g_argmin.give_back(&PyArray_Type);
     g_argmax.give_back(&PyArray_Type);
     g_accumulate.give_back(&PyUFunc_Type);
+    for (Method& method : g_reduced) method.give_back(&PyArray_Type);
   });
   m.def("roll", &rolled, py::arg("a"), py::arg("shifts"), py::arg("axes"));
   m.def("methods_taken", [] { return g_taken; });
