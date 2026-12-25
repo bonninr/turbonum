@@ -13,6 +13,14 @@ Status: draft. Tested on Linux x64 with Python 3.13 and numpy 2.5.
 
 - **Element-wise functions**: `exp`, `log`, `sin`, `tanh`, `power`, `arctan2`, `floor_divide`, `sqrt` and others (`turbonum.UFUNCS`), operators such as `a + b` included.
 - **Long arrays**: `np.sort`, `np.argsort`, `np.unique`, `np.isin`, `np.median`, `np.nanmedian`, `np.percentile`, `np.quantile`, `np.nonzero`, `np.where`, `np.bincount` and integer `np.cumsum`, on kernels of their own for 32-bit and 64-bit numbers.
+- **Chains of operations** (Python 3.13): in `(a - b) * c + d` each result that goes straight into the next operation is held back, and the chain runs in one pass, in blocks that fit the first cache.
+- **Reductions**: `sum`, `mean`, `prod`, `min`, `max`, `any` and `all` over any axes, `argmin`, `argmax`, `cumsum` and the running versions of sums, products and extremes.
+- **Selections**: `a[mask]`, `a[places]`, `a[mask] = value`, slice assignment.
+- **Copies**: `copy`, `astype`, `np.concatenate`, `np.roll`, `np.copyto`.
+- **Products**: whole numbers and booleans in `@`, `np.matmul` and `np.dot`; stacks of matrices times vectors; `np.convolve` and `np.correlate`.
+- **Random numbers**: `random`, `uniform`, `normal`, `standard_normal`, `integers` and `exponential` of `numpy.random.default_rng()` and of the older functions, with the same sequence and the same state after it.
+- **Counts**: `np.histogram`, `np.lexsort`.
+- **Large new arrays**: up to 256 MB of freed arrays stay with the process, so that the next ones need no fresh pages; `turbonum.install(keep=0)` turns this off.
 - **Rows of a matrix**: `np.median`, `np.percentile`, `np.quantile`, `np.sort` and `np.argsort` along the last axis.
 - **Lookups**: `np.interp` and `np.searchsorted`.
 - **Short arrays**: `np.sort` of 64-bit numbers and the math functions with kernels of their own (`exp`, `log`, `sin`, `cos`, `arctan`, `power`, `arctan2`, `fmod`, `remainder`, `floor_divide`), from a few items on, on processors with AVX2.
@@ -21,53 +29,72 @@ Speed-up over numpy 2.5.5, 2,000,000 values, 24 threads on a 12-core Ryzen 9 590
 
 | Case | numpy ms | turbonum ms | Faster |
 |---|---|---|---|
-| unique, integers | 633.43 | 2.55 | 248.44x |
-| searchsorted | 242.31 | 2.20 | 110.02x |
-| interp | 302.40 | 3.33 | 90.87x |
-| floor_divide | 40.94 | 0.47 | 87.64x |
-| sort, stable | 189.42 | 2.21 | 85.82x |
-| argsort, stable | 247.44 | 3.00 | 82.37x |
-| unique, ids | 41.11 | 0.50 | 81.91x |
-| argsort, stable, ids | 112.39 | 1.90 | 59.09x |
-| median, rows | 22.82 | 0.46 | 49.91x |
-| percentile | 35.75 | 0.94 | 38.02x |
-| percentile, rows | 19.55 | 0.52 | 37.55x |
-| unique, inverse | 52.63 | 1.49 | 35.22x |
-| fmod | 15.23 | 0.45 | 34.02x |
-| isin | 106.51 | 3.16 | 33.76x |
-| arctan2 | 34.67 | 1.47 | 23.57x |
-| sin | 18.50 | 0.91 | 20.30x |
-| exp | 8.79 | 0.43 | 20.24x |
-| argsort | 59.58 | 3.05 | 19.54x |
-| median | 16.73 | 0.86 | 19.50x |
-| nanmedian | 19.35 | 1.00 | 19.37x |
-| argsort, rows | 28.53 | 1.55 | 18.36x |
-| isin, ids | 5.79 | 0.33 | 17.72x |
-| arctan | 16.51 | 1.06 | 15.57x |
-| sort, rows | 12.15 | 0.82 | 14.79x |
-| power | 24.41 | 1.70 | 14.32x |
-| cbrt | 39.23 | 2.96 | 13.27x |
-| log | 9.25 | 0.70 | 13.12x |
-| hypot | 37.09 | 3.09 | 11.99x |
-| where | 7.01 | 0.62 | 11.26x |
-| sort, integers | 23.35 | 2.12 | 11.00x |
-| unique | 22.35 | 2.33 | 9.58x |
-| sort | 20.48 | 2.24 | 9.14x |
-| log1p | 18.36 | 2.04 | 9.02x |
-| tanh | 23.29 | 3.11 | 7.49x |
-| sqrt | 2.41 | 0.33 | 7.26x |
-| x * 2.5 + y | 4.98 | 0.69 | 7.23x |
-| unique, counts | 31.77 | 4.48 | 7.10x |
-| sort, float32 | 12.38 | 2.02 | 6.14x |
-| bincount | 2.33 | 0.38 | 6.12x |
-| cumsum, integers | 2.74 | 0.71 | 3.83x |
-| nonzero | 0.90 | 0.25 | 3.58x |
-| x + y | 1.06 | 0.41 | 2.56x |
-| exp, 1000 items | 5.17 | 2.74 | 1.88x |
-| sort, 1000 items | 5.65 | 3.67 | 1.54x |
-| geometric mean of 44 cases | | | **17.37x** |
+| unique, integers | 590.87 | 2.33 | 254.01x |
+| searchsorted | 240.29 | 2.02 | 118.93x |
+| interp | 302.87 | 3.41 | 88.95x |
+| floor_divide | 40.89 | 0.47 | 87.25x |
+| unique, ids | 41.73 | 0.49 | 85.25x |
+| sort, stable | 189.95 | 2.26 | 84.17x |
+| argsort, stable | 249.26 | 3.19 | 78.20x |
+| unique, inverse | 54.30 | 0.86 | 62.95x |
+| argsort, stable, ids | 112.13 | 1.94 | 57.71x |
+| median, rows | 22.76 | 0.48 | 47.09x |
+| percentile, rows | 19.64 | 0.50 | 39.54x |
+| percentile | 35.80 | 1.03 | 34.80x |
+| fmod | 15.23 | 0.44 | 34.61x |
+| isin | 106.21 | 3.17 | 33.49x |
+| exp | 8.79 | 0.39 | 22.55x |
+| arctan2 | 34.67 | 1.56 | 22.19x |
+| argsort | 60.58 | 2.78 | 21.80x |
+| sin | 17.25 | 0.92 | 18.82x |
+| median | 16.77 | 0.91 | 18.36x |
+| isin, ids | 5.78 | 0.32 | 17.87x |
+| nanmedian | 19.34 | 1.10 | 17.63x |
+| argsort, rows | 28.60 | 1.80 | 15.92x |
+| where | 7.02 | 0.46 | 15.11x |
+| arctan | 16.51 | 1.13 | 14.66x |
+| power | 24.41 | 1.69 | 14.45x |
+| sort, rows | 11.97 | 0.83 | 14.38x |
+| log | 9.25 | 0.71 | 13.09x |
+| unique, counts | 31.65 | 2.52 | 12.55x |
+| hypot | 37.09 | 3.08 | 12.02x |
+| sort, integers | 23.41 | 2.18 | 10.76x |
+| cbrt | 29.00 | 2.94 | 9.86x |
+| unique | 22.40 | 2.36 | 9.47x |
+| sort | 20.47 | 2.24 | 9.12x |
+| log1p | 18.35 | 2.03 | 9.04x |
+| bincount | 6.06 | 0.71 | 8.47x |
+| tanh | 23.28 | 3.13 | 7.45x |
+| sqrt | 2.40 | 0.35 | 6.82x |
+| sort, float32 | 12.37 | 2.10 | 5.89x |
+| x * 2.5 + y | 3.70 | 0.75 | 4.91x |
+| cumsum, integers | 2.88 | 0.78 | 3.71x |
+| nonzero | 0.89 | 0.25 | 3.51x |
+| x + y | 1.04 | 0.41 | 2.53x |
+| exp, 1000 items | 5.15 | 3.07 | 1.68x |
+| sort, 1000 items | 5.66 | 3.69 | 1.53x |
+| geometric mean of 44 cases | | | **17.53x** |
 
-On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the same 44 cases with 1,000,000 values reach **3.44x**. Highest: `unique` with the inverse 39.2x, `isin` 24.1x. Lowest: `exp` of 1000 items 1.00x, `sort` of 1000 items 1.11x, `nonzero` 1.17x, `x * 2.5 + y` 1.20x.
+Whole programs, over made-up data of a realistic size, on the same processor: the median of 5 rounds, and one run in a new process (`python bench/programs.py --rounds 5`, and with `--first`):
+
+| Program | numpy ms | turbonum ms | Faster | First run |
+|---|---|---|---|---|
+| web log: visitors, sessions, best users | 354.7 | 23.3 | 15.22x | 11.98x |
+| 1,000 bodies that attract each other | 694.8 | 55.7 | 12.48x | 8.71x |
+| k-means, 200,000 points | 624.5 | 55.5 | 11.25x | 10.57x |
+| heat in a plate, 100 steps | 273.6 | 33.6 | 8.15x | 11.56x |
+| photo: contrast, blur, edges, thumbnail | 206.0 | 28.1 | 7.34x | 5.07x |
+| sensor: gaps, spikes, sums by hour | 139.6 | 23.8 | 5.87x | 4.57x |
+| Monte Carlo of 20,000 price paths | 122.1 | 20.9 | 5.85x | 3.43x |
+| 5,000 random walks | 48.1 | 9.1 | 5.29x | 3.89x |
+| Mandelbrot set | 124.7 | 25.4 | 4.91x | 4.66x |
+| Black-Scholes, 1,000,000 options | 51.7 | 11.0 | 4.71x | 3.61x |
+| game of life | 37.3 | 29.8 | 1.25x | 3.07x |
+| picture from a few singular values | 183.9 | 185.2 | 0.99x | 1.00x |
+| neural network of two layers | 99.1 | 100.8 | 0.98x | 1.06x |
+| geometric mean | | | **4.77x** | **4.37x** |
+
+On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the 44 single operations with 1,000,000 values reach **3.44x**. Highest: `unique` with the inverse 39.2x, `isin` 24.1x. Lowest: `exp` of 1000 items 1.00x, `sort` of 1000 items 1.11x, `nonzero` 1.17x, `x * 2.5 + y` 1.20x.
 
 ## How it works
 
@@ -85,7 +112,11 @@ Rules that keep results identical:
 - Part k of a loop goes to the same last-level cache every time, so arrays that fit all caches together stay there.
 - Percentiles and medians use numpy's formula; a kernel looks up the values that the formula asks for.
 - Where numpy's order of equal items depends on its algorithm, numpy does the work: ties in the default `argsort`, zeros of both signs, NaNs with different bits.
-- Reductions, accumulations and overlapping memory run in one piece.
+- Sums add up in numpy's order: the axes that stay are shared out among the threads, and a long line of floating-point numbers is cut where numpy's own sum halves it.
+- An operation in a chain runs the same loop on the same values as alone, and what it raises is reported under its name, in the order of the program.
+- Products of whole numbers are exact in any order. Those of floating-point matrices stay with numpy's own library.
+- Threads draw random numbers from places of their own in the one sequence, which the generator can reach by a jump.
+- Overlapping memory runs in one piece.
 - Floating-point flags of all threads are merged, so `np.errstate` warnings and errors are unchanged.
 - Functions replaced at Python level run again in one piece when a piece raises or warns.
 - Work goes only to threads that exist: where the system gives fewer than asked for, or none, those there are do it all. A process made by fork starts threads of its own.
@@ -110,5 +141,5 @@ The processor decides between the loops for AVX2 and, on Linux and macOS, those 
 ## Roadmap
 
 - Default `argsort` of arrays with ties, and sorting of arrays with zeros of both signs.
-- Boolean masks and fancy indexing, which numpy builds into its array type.
+- Chains of operations for Python 3.12 and 3.14.
 - Free-threaded Python.
