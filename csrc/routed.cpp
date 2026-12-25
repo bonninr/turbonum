@@ -77,6 +77,14 @@ PyObject* call(PyObject* self, PyObject* const* args, std::size_t flags, PyObjec
       return PyObject_Vectorcall(r->small, args, flags, names);
     }
   }
+  if (count > r->at && (PyList_CheckExact(args[r->at]) || PyTuple_CheckExact(args[r->at]))) {  // of arrays, all small
+    PyObject* const* items = PySequence_Fast_ITEMS(args[r->at]);
+    const Py_ssize_t n = PySequence_Fast_GET_SIZE(args[r->at]);
+    npy_intp total = 0;
+    Py_ssize_t i = 0;
+    for (; i < n && PyArray_CheckExact(items[i]); ++i) total += PyArray_SIZE(reinterpret_cast<PyArrayObject*>(items[i]));
+    if (n > 0 && i == n && total < r->most) return PyObject_Vectorcall(r->small, args, flags, names);
+  }
   return PyObject_Vectorcall(r->large, args, flags, names);
 }
 

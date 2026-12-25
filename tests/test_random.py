@@ -86,3 +86,61 @@ def test_interpolation_in_order():
                 assert np.interp(x, at, height, **ends).tobytes() == want.tobytes(), m
             finally:
                 turbonum.uninstall()
+
+
+OLD = {
+    "rand": lambda g, n: g.rand(*n) if type(n) is tuple else g.rand(n),
+    "random_sample": lambda g, n: g.random_sample(n),
+    "random": lambda g, n: g.random(n),
+    "uniform": lambda g, n: g.uniform(-3, 2.5, n),
+    "randn": lambda g, n: g.randn(*n) if type(n) is tuple else g.randn(n),
+    "standard_normal": lambda g, n: g.standard_normal(size=n),
+    "normal": lambda g, n: g.normal(5, 0.1, n),
+    "normal_flat": lambda g, n: g.normal(1, 0, n),
+    "coins": lambda g, n: g.randint(2, size=n),
+    "randint": lambda g, n: g.randint(0, 100, n),
+    "randint_128": lambda g, n: g.randint(-64, 64, n),
+    "randint_many": lambda g, n: g.randint(1, 3_000_000_000, n),
+    "randint_most": lambda g, n: g.randint(0, 1 << 32, n),
+    "randint_wide": lambda g, n: g.randint(0, 1 << 33, n),
+    "randint_i4": lambda g, n: g.randint(0, 1000, n, dtype=np.int32),
+    "randint_u1": lambda g, n: g.randint(0, 77, n, dtype=np.uint8),
+    "randint_one": lambda g, n: g.randint(5, 6, n),
+    "randint_none": lambda g, n: g.randint(5, 5, n),
+    "choice": lambda g, n: g.choice(1000, n),
+    "scale_below": lambda g, n: g.normal(0, -1, n),
+}
+
+
+def run_old(draw, g, size, before):
+    g.seed(7)
+    before(g)
+    try:
+        found = draw(g, size)
+    except Exception as error:
+        return type(error), str(error)
+    state = g.get_state(legacy=False)
+    key = state["state"].pop("key").tobytes()
+    return found.dtype, found.shape, found.flags.owndata, found.tobytes(), key, str(state), g.standard_normal(5).tobytes()
+
+
+@pytest.mark.parametrize("name", OLD)
+def test_old_draws(name):
+    starts = [lambda g: None, lambda g: g.randn(), lambda g: g.randint(0, 9, 621, dtype=np.int32), lambda g: (g.randn(3), g.randint(5))]
+    for size in [*SIZES, 249_600, 16_384 * 3 + 1]:
+        for before in starts:
+            for g in (np.random.RandomState(1), np.random):
+                want = run_old(OLD[name], g, size, before)
+                turbonum.install()
+                try:
+                    assert run_old(OLD[name], g, size, before) == want, (size, starts.index(before))
+                finally:
+                    turbonum.uninstall()
+
+
+def test_numpys_functions_are_back():
+    before = [np.random.randn, np.random.rand, np.random.normal, np.random.RandomState.__dict__["randn"]]
+    turbonum.install()
+    assert np.random.randn is not before[0] and np.random.randn.__doc__ == before[0].__doc__
+    turbonum.uninstall()
+    assert [np.random.randn, np.random.rand, np.random.normal, np.random.RandomState.__dict__["randn"]] == before

@@ -247,22 +247,6 @@ py::object nonzero_array(const py::array& a) {
   return with_type(a, [&](auto zero) { return places_of<decltype(zero)>(a); });
 }
 
-py::object choose_array(const py::array& pick, const py::array& x, const py::array& y) {
-  const auto write = [&](auto zero) -> py::object {
-    using U = decltype(zero);  // whole bit patterns: a NaN keeps its own
-    py::array out = like(x, x.size());
-    const bool* p = data<bool>(pick);
-    const U *a = data<U>(x), *b = data<U>(y);
-    U* to = target<U>(out);
-    without_gil([&, n = x.size()] {
-      choose(p, a, b, n, to);
-      return true;
-    });
-    return out;
-  };
-  return x.itemsize() == 8 ? write(u64{}) : write(u32{});
-}
-
 py::object cumsum_array(const py::array& a) {
   py::array out = fresh(NPY_INTP, a.size());
   const i64* v = data<i64>(a);
@@ -327,7 +311,6 @@ void add_kernels(py::module_& m) {
   m.def("isin", &isin_array, py::arg("a"), py::arg("set"), py::arg("invert"));
   m.def("bincount", &bincount_array, py::arg("a"), py::arg("least"));
   m.def("nonzero", &nonzero_array);
-  m.def("choose", &choose_array);
   m.def("cumsum", &cumsum_array);
   m.def("search", &search_array, py::arg("grid"), py::arg("a"), py::arg("right"));
   m.def("interp", &interp_array, py::arg("x"), py::arg("at"), py::arg("value"), py::arg("low"), py::arg("high"),

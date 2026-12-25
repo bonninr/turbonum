@@ -154,21 +154,6 @@ void Nonzero<T>::read(i64* out) const {
   });
 }
 
-template <class T>
-void choose(const bool* pick, const T* x, const T* y, i64 n, T* out) {
-  const bool past = worth_streaming(static_cast<std::size_t>(n) * (3 * sizeof(T) + 1));
-  run_ranges(tasks_for(n), n, [&](int, i64 lo, i64 hi) {
-    write_blocks(out, lo, hi, past, [&](T* to, i64 from, i64 end) {
-      const bool* p = pick + from;
-      const T *a = x + from, *b = y + from;
-      for (i64 i = 0; i < end - from; ++i) {
-        const T s = a[i], t = b[i];
-        to[i] = p[i] ? s : t;
-      }
-    });
-  });
-}
-
 namespace {
 
 void wait_for(const std::atomic<bool>& ready) {
@@ -224,7 +209,5 @@ template std::pair<i64, i64> extent<i64>(const i64*, i64);
 template std::pair<std::int32_t, std::int32_t> extent<std::int32_t>(const std::int32_t*, i64);
 template void bincount<i64>(const i64*, i64, i64*, i64);
 template void bincount<std::int32_t>(const std::int32_t*, i64, i64*, i64);
-template void choose<u64>(const bool*, const u64*, const u64*, i64, u64*);
-template void choose<u32>(const bool*, const u32*, const u32*, i64, u32*);
 
 }  // namespace turbo

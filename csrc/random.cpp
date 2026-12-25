@@ -21,6 +21,8 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "loop.h"
@@ -232,6 +234,138 @@ void integers(Pcg& g, bool& has, u32& kept, u32 range, T off, i64 n, T* out) {
 
 #endif
 
+#ifdef TURBO_RANDOM
+
+// ---- the older generator, behind numpy.random.rand and the like ----
+//
+// The Mersenne twister makes 624 words at a time from the 624 before. That is
+// quick, and one thread does it for the next stretch while the others make
+// values of the last one.
+
+constexpr i64 kWords = 624;
+
+struct Twister {
+  std::vector<u32> key;  // 624 words
+  i64 pos;
+  bool has;
+  double kept;
+};
+
+void next_words(const u32* from, u32* to) {
+  constexpr i64 kApart = 397;
+  const auto mix = [](u32 a, u32 b) {
+    const u32 y = (a & 0x80000000u) | (b & 0x7fffffffu);
+    return y >> 1 ^ (-(y & 1) & 0x9908b0dfu);
+  };
+#pragma GCC ivdep
+  for (i64 i = 0; i < kWords - kApart; ++i) to[i] = from[i + kApart] ^ mix(from[i], from[i + 1]);
+#pragma GCC ivdep
+  for (i64 i = kWords - kApart; i < kWords - 1; ++i) to[i] = to[i + kApart - kWords] ^ mix(from[i], from[i + 1]);
+  to[kWords - 1] = to[kApart - 1] ^ mix(from[kWords - 1], to[0]);
+}
+
+inline void temper(const u32* from, i64 n, u32* to) {
+  for (i64 i = 0; i < n; ++i) {
+    u32 y = from[i];
+    y ^= y >> 11;
+    y ^= y << 7 & 0x9d2c5680u;
+    y ^= y << 15 & 0xefc60000u;
+    to[i] = y ^ y >> 18;
+  }
+}
+
+inline double unit_of(u32 a, u32 b) { return (static_cast<double>(a >> 5) * 67108864.0 + static_cast<double>(b >> 6)) / 9007199254740992.0; }
+
+// n values, each group of them from `kUnit` words, or none if the words do not
+// suit. read(words, units, to, most) makes up to `most` values of tempered
+// words and gives {values, units read}. `each`: values to expect of a unit.
+template <int kUnit, int kGroup, class T, class Read>
+void twist(Twister& g, i64 n, T* out, double each, const Read& read) {
+  constexpr i64 kFront = 8, kBlock = 1024 / kUnit;  // units tempered at a time
+  const i64 most_blocks = 16 * std::max(threads(), 2);
+  struct Stretch {
+    std::vector<u32> raw;
+    i64 blocks = 0, start = 0;  // the first word not used yet
+    u32* words() { return raw.data() + kFront; }
+  } now, next;
+  const auto want = [&](i64 values) {
+    return std::clamp<i64>(static_cast<i64>(static_cast<double>(values) / each * 1.01 * kUnit) / kWords + 2, 1, most_blocks);
+  };
+  const auto make = [&](Stretch& s, const u32* before, i64 blocks) {
+    s.raw.resize(static_cast<std::size_t>(kFront + blocks * kWords));
+    for (i64 b = 0; b < blocks; ++b, before = s.words() + (b - 1) * kWords) next_words(before, s.words() + b * kWords);
+    s.blocks = blocks;
+  };
+  now.raw.resize(static_cast<std::size_t>(kFront + kWords));
+  std::copy(g.key.begin(), g.key.end(), now.words());
+  now.blocks = 1;
+  now.start = g.pos;
+  struct Part {
+    std::vector<T> value;
+    i64 count = 0;
+  };
+  std::vector<Part> parts;
+  const auto convert = [&](const u32* words, i64 units, T* to, i64 most, i64& used) {
+    u32 w[kBlock * kUnit];
+    i64 made = 0;
+    for (used = 0; used < units && made < most;) {
+      const i64 some = std::min(kBlock, units - used);
+      temper(words + used * kUnit, some * kUnit, w);
+      const auto [values, read_units] = read(w, some, to + made, most - made);
+      made += values;
+      used += read_units;
+    }
+    return made;
+  };
+  for (i64 done = 0;;) {
+    const i64 units = (now.blocks * kWords - now.start) / kUnit;
+    const i64 left = n - done - static_cast<i64>(static_cast<double>(units) * each * 0.98);
+    const i64 pieces = std::clamp<i64>(units * kUnit / 8192, 1, 2 * threads());
+    parts.resize(std::max(parts.size(), static_cast<std::size_t>(pieces)));
+    const u32* last = now.words() + (now.blocks - 1) * kWords;
+    next.blocks = 0;
+    run(static_cast<int>(pieces) + (left > 0), [&](int t) {
+      if (left > 0 && t-- == 0) return make(next, last, want(left));
+      Part& p = parts[static_cast<std::size_t>(t)];
+      const i64 lo = units * t / pieces, hi = units * (t + 1) / pieces;
+      if (p.value.size() < static_cast<std::size_t>((hi - lo) * kGroup)) p.value.resize(static_cast<std::size_t>((hi - lo) * kGroup));
+      i64 used;
+      p.count = convert(now.words() + now.start + lo * kUnit, hi - lo, p.value.data(), (hi - lo) * kGroup, used);
+    });
+    std::vector<i64> to(static_cast<std::size_t>(pieces) + 1, done);
+    i64 end = 0;
+    for (; end < pieces && to[static_cast<std::size_t>(end)] < n; ++end) to[static_cast<std::size_t>(end) + 1] = to[static_cast<std::size_t>(end)] + parts[static_cast<std::size_t>(end)].count;
+    run(static_cast<int>(end), [&](int t) {
+      const auto k = static_cast<std::size_t>(t);
+      std::copy_n(parts[k].value.data(), std::min(to[k + 1], n) - to[k], out + to[k]);
+    });
+    done = to[static_cast<std::size_t>(end)];
+    if (done >= n) {
+      // Where the generator stands after the value that completes it.
+      const i64 t = end - 1, lo = units * t / pieces, hi = units * (t + 1) / pieces, need = n - to[static_cast<std::size_t>(t)];
+      Part& p = parts[static_cast<std::size_t>(t)];
+      i64 used;
+      const i64 made = convert(now.words() + now.start + lo * kUnit, hi - lo, p.value.data(), need, used);
+      if constexpr (kGroup == 2) {
+        g.has = made > need;
+        g.kept = g.has ? static_cast<double>(p.value[static_cast<std::size_t>(need)]) : 0.0;
+      }
+      const i64 stop = now.start + (lo + used) * kUnit, block = (stop - 1) / kWords;
+      std::copy_n(now.words() + block * kWords, kWords, g.key.begin());
+      g.pos = stop - block * kWords;
+      return;
+    }
+    if (!next.blocks) make(next, last, want(n - done));
+    // Words that are too few for a value go before the next ones.
+    const i64 rest = now.blocks * kWords - now.start - units * kUnit;
+    std::copy_n(now.words() + now.blocks * kWords - rest, rest, next.words() - rest);
+    next.start = -rest;
+    std::swap(now, next);
+  }
+}
+
+#endif
+
 py::array empty(const std::vector<npy_intp>& shape, int type) {
   PyObject* made = PyArray_SimpleNew(static_cast<int>(shape.size()), shape.data(), type);
   if (!made) throw py::error_already_set();
@@ -279,14 +413,97 @@ py::object draw(int what, u64 high, u64 low, u64 inc_high, u64 inc_low, bool has
 #endif
 }
 
-// ---- methods of numpy.random.Generator ----
+// The same for the older generator; there, whole numbers are drawn until one
+// under a mask of ones is not above the range.
+py::object draw_old(int what, const py::array_t<u32, py::array::c_style>& key, i64 pos, bool has, double kept, const std::vector<npy_intp>& shape, py::object lowest, py::object range) {
+#ifdef TURBO_RANDOM
+  if (key.size() != kWords || pos < 0 || pos > kWords) return py::none();
+  Twister g{std::vector<u32>(key.data(), key.data() + kWords), pos, has, kept};
+  npy_intp n = 1;
+  for (npy_intp k : shape) n *= k;
+  py::array out = empty(shape, what < 2 ? NPY_DOUBLE : what == 2 ? NPY_INT64 : NPY_INT32);
+  void* to = PyArray_DATA(reinterpret_cast<PyArrayObject*>(out.ptr()));
+  const double a = what < 2 ? lowest.cast<double>() : 0, b = what < 2 ? range.cast<double>() : 0;
+  const i64 off = what < 2 ? 0 : lowest.cast<i64>();
+  const u32 most = what < 2 ? 0 : range.cast<u32>();
+  using Read = std::pair<i64, i64>;
+  {
+    const py::gil_scoped_release free;
+    if (what == 0) {
+      const bool plain = a == 0 && b == 1 && std::signbit(a);
+      twist<2, 1>(g, n, static_cast<double*>(to), 1.0, [&](const u32* w, i64 units, double* o, i64 limit) {
+        const i64 some = std::min(units, limit);
+        for (i64 i = 0; i < some; ++i) o[i] = unit_of(w[2 * i], w[2 * i + 1]);
+        if (!plain)
+          for (i64 i = 0; i < some; ++i) o[i] = a + b * o[i];
+        return Read{some, some};
+      });
+    } else if (what == 1) {
+      const bool plain = a == 0 && b == 1 && std::signbit(a);
+      const auto turned = [&](double v) { return plain ? v : a + b * v; };
+      auto* o = static_cast<double*>(to);
+      i64 left = n;
+      if (g.has && left) {
+        *o++ = turned(g.kept);
+        g.has = false;
+        g.kept = 0;
+        --left;
+      }
+      if (left)
+        twist<4, 2>(g, left, o, 2 * 0.78539816339744831, [&](const u32* w, i64 units, double* v, i64 limit) {
+          i64 made = 0, i = 0;
+          for (; i < units && made < limit; ++i) {
+            const double x = 2.0 * unit_of(w[4 * i], w[4 * i + 1]) - 1.0, y = 2.0 * unit_of(w[4 * i + 2], w[4 * i + 3]) - 1.0;
+            const double r = x * x + y * y;
+            if (r >= 1.0 || r == 0.0) continue;
+            const double f = std::sqrt(-2.0 * std::log(r) / r);
+            v[made] = turned(f * y);
+            v[made + 1] = made + 1 == limit ? f * x : turned(f * x);  // kept for the next call as it is
+            made += 2;
+          }
+          return Read{made, i};
+        });
+    } else {
+      u32 mask = most;
+      for (int s = 1; s < 32; s *= 2) mask |= mask >> s;
+      const auto whole = [&](auto* o) {
+        using T = std::remove_reference_t<decltype(*o)>;
+        twist<1, 1>(g, n, o, (static_cast<double>(most) + 1) / (static_cast<double>(mask) + 1), [&](const u32* w, i64 units, T* v, i64 limit) {
+          i64 made = 0, i = 0;
+          if (limit >= units) {
+            for (; i < units; ++i) {
+              const u32 x = w[i] & mask;
+              v[made] = static_cast<T>(off + static_cast<i64>(x));
+              made += x <= most;
+            }
+          } else {
+            for (; i < units && made < limit; ++i)
+              if ((w[i] & mask) <= most) v[made++] = static_cast<T>(off + static_cast<i64>(w[i] & mask));
+          }
+          return Read{made, i};
+        });
+      };
+      if (what == 2) whole(static_cast<i64*>(to));
+      else whole(static_cast<std::int32_t*>(to));
+    }
+  }
+  py::array_t<u32> after(kWords);
+  std::copy(g.key.begin(), g.key.end(), after.mutable_data());
+  return py::make_tuple(out, after, g.pos, g.has, g.kept);
+#else
+  (void)what, (void)key, (void)pos, (void)has, (void)kept, (void)shape, (void)lowest, (void)range;
+  return py::none();
+#endif
+}
+
+// ---- methods of numpy.random.Generator and RandomState ----
 
 constexpr npy_intp kLeast = 1 << 14;
 
 // Large sizes go to a function in Python, which gives None for what is not ours.
 struct Drawn {
   Method method;
-  int size_at;  // place of the argument `size`
+  int size_at;  // place of the argument `size`; -1: all arguments are sizes of axes
   PyObject* fast = nullptr;
 };
 
@@ -314,8 +531,29 @@ PyObject* drawn(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObjec
 Drawn g_drawn[] = {{{"random", &drawn<0>}, 0}, {{"uniform", &drawn<1>}, 2}, {{"standard_normal", &drawn<2>}, 0}, {{"normal", &drawn<3>}, 2}, {{"integers", &drawn<4>}, 2}};
 
 template <int I>
-PyObject* drawn(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
-  const Drawn& d = g_drawn[I];
+PyObject* drawn_old(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names);
+
+Drawn g_old[] = {{{"random_sample", &drawn_old<0>}, 0}, {{"rand", &drawn_old<1>}, -1}, {{"uniform", &drawn_old<2>}, 2}, {{"standard_normal", &drawn_old<3>}, 0},
+                 {{"randn", &drawn_old<4>}, -1}, {{"normal", &drawn_old<5>}, 2}, {{"randint", &drawn_old<6>}, 2}};
+
+PyObject* draw_or_pass_on(const Drawn& d, PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  if (d.size_at < 0) {
+    npy_intp n = count && count < 8 && !names ? 1 : 0;
+    for (Py_ssize_t i = 0; i < count && n; ++i) {
+      const npy_intp k = PyLong_CheckExact(args[i]) ? PyLong_AsSsize_t(args[i]) : 0;
+      if (k == -1) PyErr_Clear();
+      n = k > 0 && k <= (npy_intp{1} << 40) / n ? n * k : 0;
+    }
+    if (n >= kLeast && threads() > 1 && !is_inline()) {
+      PyObject* all[9] = {self};
+      std::copy(args, args + count, all + 1);
+      PyObject* found = PyObject_Vectorcall(d.fast, all, static_cast<std::size_t>(count) + 1, nullptr);
+      if (found && found != Py_None) return found;
+      if (!found) PyErr_Clear();
+      Py_XDECREF(found);
+    }
+    return d.method.pass_on(self, args, count, names);
+  }
   PyObject* size = count > d.size_at ? args[d.size_at] : nullptr;
   const Py_ssize_t named = names ? PyTuple_GET_SIZE(names) : 0;
   for (Py_ssize_t i = 0; !size && i < named; ++i)
@@ -331,22 +569,39 @@ PyObject* drawn(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObjec
   return d.method.pass_on(self, args, count, names);
 }
 
+template <int I>
+PyObject* drawn(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  return draw_or_pass_on(g_drawn[I], self, args, count, names);
+}
+template <int I>
+PyObject* drawn_old(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  return draw_or_pass_on(g_old[I], self, args, count, names);
+}
+
+template <std::size_t N>
+void take_all(Drawn (&all)[N], const py::type& type, const py::dict& fast) {
+#ifdef TURBO_RANDOM
+  for (Drawn& d : all) {
+    Py_XSETREF(d.fast, Py_NewRef(py::object(fast[d.method.name]).ptr()));
+    d.method.take(reinterpret_cast<PyTypeObject*>(type.ptr()));
+  }
+#else
+  (void)all, (void)type, (void)fast;
+#endif
+}
+
 }  // namespace
 
 void add_random(py::module_& m) {
   m.def("draw", &draw);
-  m.def("take_generator", [](const py::type& generator, const py::dict& fast) {
-#ifdef TURBO_RANDOM
-    for (Drawn& d : g_drawn) {
-      Py_XSETREF(d.fast, Py_NewRef(py::object(fast[d.method.name]).ptr()));
-      d.method.take(reinterpret_cast<PyTypeObject*>(generator.ptr()));
-    }
-#else
-    (void)generator, (void)fast;
-#endif
+  m.def("draw_old", &draw_old);
+  m.def("take_generators", [](const py::type& generator, const py::dict& fast, const py::type& old, const py::dict& fast_old) {
+    take_all(g_drawn, generator, fast);
+    take_all(g_old, old, fast_old);
   });
-  m.def("give_back_generator", [](const py::type& generator) {
+  m.def("give_back_generators", [](const py::type& generator, const py::type& old) {
     for (Drawn& d : g_drawn) d.method.give_back(reinterpret_cast<PyTypeObject*>(generator.ptr()));
+    for (Drawn& d : g_old) d.method.give_back(reinterpret_cast<PyTypeObject*>(old.ptr()));
   });
 }
 

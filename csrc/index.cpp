@@ -17,6 +17,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "copies.h"
 #include "loop.h"
 #include "pool.h"
 
@@ -303,7 +304,39 @@ PyObject* get(PyObject* self, PyObject* key) {
   return g_get(self, key);
 }
 
+bool is_basic(PyObject* key) {
+  return PySlice_Check(key) || PyLong_CheckExact(key) || key == Py_Ellipsis || key == Py_None;
+}
+
+// a[1:, ::2] = b for a large b: 1 done, 0 numpy's to do.
+int set_part(PyObject* self, PyObject* key, PyArrayObject* value) {
+  auto* a = reinterpret_cast<PyArrayObject*>(self);
+  if (!simple(a) || !PyArray_ISBEHAVED(a) || (PyArray_FLAGS(a) & kWarnOnWrite)) return 0;
+  if (PyTuple_CheckExact(key)) {
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(key); ++i)
+      if (!is_basic(PyTuple_GET_ITEM(key, i))) return 0;
+  } else if (!is_basic(key)) {
+    return 0;
+  }
+  // Written over itself, as after a[1:] += b: nothing to do there.
+  const char *lo = PyArray_BYTES(a), *at = PyArray_BYTES(value);
+  if (PyArray_IS_C_CONTIGUOUS(a) && at >= lo && at < lo + PyArray_NBYTES(a)) return 0;
+  PyObject* part = g_get(self, key);
+  if (!part) {
+    PyErr_Clear();  // numpy says it again
+    return 0;
+  }
+  const int done = PyArray_CheckExact(part) && copy_all(reinterpret_cast<PyArrayObject*>(part), value);
+  Py_DECREF(part);
+  return done;
+}
+
 int set(PyObject* self, PyObject* key, PyObject* value) {
+  if (value && PyArray_CheckExact(value) && PyArray_CheckExact(self) && PyArray_NBYTES(reinterpret_cast<PyArrayObject*>(value)) >= kLeastCopy &&
+      set_part(self, key, reinterpret_cast<PyArrayObject*>(value))) {
+    ++g_found;
+    return 0;
+  }
   if (value) {
     if (PyArrayObject* k = large(self, key); k && PyArray_TYPE(k) == NPY_BOOL) {
       const int done = set_mask(reinterpret_cast<PyArrayObject*>(self), k, value);

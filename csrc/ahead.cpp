@@ -74,7 +74,7 @@ struct Thing {
   int place = 0;
   std::vector<PyObject*> path;  // attributes on the way to it; the code object keeps their names
 };
-enum class Must : std::uint8_t { value, array, index, ufunc, null };
+enum class Must : std::uint8_t { value, array, index, ufunc, null, type };
 struct Need {
   Thing thing;
   Must must;
@@ -282,6 +282,12 @@ Plan look(PyCodeObject* code, const Code& c, int at) {
           plan.possible = (v.op == call && more == v.arg) || (v.op == call_kw && more == v.arg + 1);
           return plan;
         }
+        if ((u.arg & 1) && PyUnicode_CompareWithASCIIString(name, "astype") == 0) {
+          if (!need(t, Must::array)) return plan;
+          stack.push_back({Thing::method, 0, {}});
+          stack.push_back({Thing::method, 0, {}});
+          break;
+        }
         if (t.from == Thing::value || t.from == Thing::index || t.from == Thing::null || t.from == Thing::method) return plan;
         t.path.push_back(name);
         stack.push_back(std::move(t));
@@ -337,6 +343,14 @@ Plan look(PyCodeObject* code, const Code& c, int at) {
       }
       case call: {
         bool taken = false;
+        if (u.arg == 1 && stack.size() >= 3 && stack[stack.size() - 2].from == Thing::method) {  // a.astype(type)
+          Thing type = pop();
+          if (type.from == Thing::value || !need(type, Must::type)) return plan;
+          pop();
+          pop();
+          stack.push_back({Thing::value, 0, {}});
+          break;
+        }
         for (int i = 0; i < u.arg; ++i) {
           Thing t = pop();
           if (t.from == Thing::result) taken = true;
@@ -444,13 +458,37 @@ bool holds(const Need& need, const Frame* f, const PyCodeObject* code) {
       const auto* u = reinterpret_cast<PyUFuncObject*>(v);
       return u->nin == need.inputs && u->nout == 1 && !u->core_enabled;
     }
+    case Must::type: {  // one that numpy knows without running any code
+      if (!PyType_Check(v)) return false;
+      auto* t = reinterpret_cast<PyTypeObject*>(v);
+      return t == &PyFloat_Type || t == &PyLong_Type || t == &PyBool_Type || t == &PyComplex_Type ||
+             (!(t->tp_flags & Py_TPFLAGS_HEAPTYPE) && PyType_IsSubtype(t, &PyGenericArrType_Type));
+    }
     default: return false;
   }
 }
 
+struct Place {
+  const Frame* frame = nullptr;
+  const PyCodeObject* code = nullptr;
+  const Plan* plan = nullptr;
+  PyObject* const* stack = nullptr;
+};
+
+// The plan for the instruction that runs now, if there is one that can work.
+bool find_place(Place& p);
+bool all_hold(const Place& p) {
+  for (const Need& need : p.plan->needs)
+    if (!holds(need, p.frame, p.code)) return no(14);
+  g_why = 0;
+  return true;
+}
+
 }  // namespace
 
-bool is_passed_on(PyObject* ufunc, PyObject* const* args, int nin, PyObject* out) {
+namespace {
+
+bool find_place(Place& p) {
   if (!g_known) return no(1);
   auto* f = reinterpret_cast<Frame*>(PyThreadState_GetUnchecked()->current_frame);
   if (!f || f->owner > 1 || !f->code || !PyCode_Check(f->code)) return no(2);  // of a function or generator
@@ -463,8 +501,28 @@ bool is_passed_on(PyObject* ufunc, PyObject* const* args, int nin, PyObject* out
   if (found == c->plans.end()) found = c->plans.emplace(static_cast<int>(at), look(code, *c, static_cast<int>(at))).first;
   const Plan& plan = found->second;
   if (!plan.possible) return no(5);
+  p = {f, code, &plan, f->slots + code->co_nlocalsplus};
+  return true;
+}
+
+}  // namespace
+
+bool is_method_passed_on(PyObject* method, PyObject* self, PyObject* const* args, Py_ssize_t count) {
+  Place p;
+  if (!find_place(p)) return false;
+  const int d = p.plan->depth, n = static_cast<int>(count);
+  if (p.plan->op != call || p.plan->count != n || d < n + 2 || d > p.code->co_stacksize) return no(15);
+  if (args != p.stack + d - n || p.stack[d - n - 1] != self || p.stack[d - n - 2] != method) return no(16);
+  return all_hold(p);
+}
+
+bool is_passed_on(PyObject* ufunc, PyObject* const* args, int nin, PyObject* out) {
+  Place p;
+  if (!find_place(p)) return false;
+  const Plan& plan = *p.plan;
+  const PyCodeObject* code = p.code;
   // The operands of this very instruction?
-  PyObject** stack = f->slots + code->co_nlocalsplus;
+  PyObject* const* stack = p.stack;
   const int d = plan.depth;
   if (d > code->co_stacksize || d < 1 || (d < 2 && plan.op != unary_negative && plan.op != unary_invert)) return no(6);
   if (out && (out != args[0] || plan.op == call || plan.op == compare_op)) return no(7);
@@ -488,10 +546,7 @@ bool is_passed_on(PyObject* ufunc, PyObject* const* args, int nin, PyObject* out
       break;
     default: return no(13);
   }
-  for (const Need& need : plan.needs)
-    if (!holds(need, f, code)) return no(14);
-  g_why = 0;
-  return true;
+  return all_hold(p);
 }
 
 void set_instructions(PyObject* numbers, PyObject* caches) {
@@ -534,6 +589,7 @@ void set_instructions(PyObject* numbers, PyObject* caches) {
 #else
 
 bool is_passed_on(PyObject*, PyObject* const*, int, PyObject*) { return no(1); }
+bool is_method_passed_on(PyObject*, PyObject*, PyObject* const*, Py_ssize_t) { return no(1); }
 void set_instructions(PyObject*, PyObject*) {}
 
 #endif

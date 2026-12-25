@@ -499,7 +499,7 @@ KERNELS = {
     **dict.fromkeys("unique unique_index unique_inverse unique_counts unique_all unique_nan".split(), "unique"),
     **dict.fromkeys("isin isin_not isin_sort isin_list".split(), "isin"),
     **dict.fromkeys("nonzero nonzero_bool flatnonzero where_places".split(), "nonzero"),
-    "where": "choose",
+    "where": "choose_any",
     "cumsum": "cumsum",
     "bincount": "count_small",
 }

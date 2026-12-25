@@ -11,6 +11,9 @@ namespace turbo {
 // memory numpy uses again because nobody else has it.
 bool is_passed_on(PyObject* ufunc, PyObject* const* args, int nin, PyObject* out);
 
+// The same for a method of an array.
+bool is_method_passed_on(PyObject* method, PyObject* self, PyObject* const* args, Py_ssize_t count);
+
 // Why the last answer was no: for tests.
 int why();
 

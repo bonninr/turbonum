@@ -25,6 +25,10 @@ struct Call {  // of a ufunc with one result, that has a loop for these types
 // call stands alone, and everything held back has to be settled before it.
 PyObject* chained(const Call& call);
 
+// The same for a.astype(type) as the interpreter calls it: `method` with the
+// array and its arguments. nullptr without an error: not held back.
+PyObject* chained_cast(PyArrayObject* a, int type, PyObject* method, PyObject* const* args, Py_ssize_t count);
+
 // Whether anything is held back in this thread; to compute it now, or one array of it.
 bool waiting();
 npy_intp least_chain();  // fewest elements

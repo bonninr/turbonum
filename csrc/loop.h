@@ -42,5 +42,6 @@ void add_methods(pybind11::module_& m);
 void add_counts(pybind11::module_& m);
 void add_chain(pybind11::module_& m);
 void add_random(pybind11::module_& m);
+void add_copies(pybind11::module_& m);
 
 }  // namespace turbo

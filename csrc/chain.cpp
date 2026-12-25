@@ -138,7 +138,7 @@ struct Leaf {
 
 struct Node {
   PyUFuncObject* ufunc = nullptr;  // never freed: turbonum holds a reference
-  const Loop* loop = nullptr;
+  const Loop* loop = nullptr;    // nullptr: only a conversion of its one leaf
   void* data = nullptr;
   int nin = 0;
   npy_intp size = 0;  // of an element of the result
@@ -279,6 +279,7 @@ struct Plan {
       for (int k = 0; k < n.nin; ++k) {
         int& f = fetched[i][static_cast<std::size_t>(k)] = -1;
         const auto from = static_cast<std::size_t>(n.in[k].at);
+        if (!n.loop) continue;  // goes straight to the slot of the result
         if (!n.in[k].leaf) {
           read.push_back(place[from]);
           if (n.in[k].gather) read.push_back(f = new_slot());
@@ -326,12 +327,32 @@ struct Plan {
     const npy_intp cut = rows ? block / line * line : std::min(block, (line / ((line + block - 1) / block) + 63) / 64 * 64);
     const auto inner = static_cast<std::size_t>(axes - 1);
     const npy_intp outer_out = axes > 1 ? out[inner - 1] : 0;
+    const auto fetch = [&](std::size_t j, npy_intp row, npy_intp column, npy_intp n, char* o) {
+      const Leaf& leaf = tree.leaves[j];
+      char* data = PyArray_BYTES(leaf.array);
+      if (!rows || dense[j]) {
+        leaf.gather(at(data, steps[j], row, column), 0, 1, rows ? leaf.size : steps[j][inner], n, o);
+        return;
+      }
+      stretches(row, n / line, [&](npy_intp first, npy_intp many) {
+        leaf.gather(at(data, steps[j], first, 0), steps[j][inner - 1], many, steps[j][inner], line, o);
+        o += many * line * leaf.wanted;
+      });
+    };
     int seen[kNodes] = {};
     for (npy_intp from = lo; from < hi;) {
       const npy_intp row = from / line, column = from - row * line;
       const npy_intp n = std::min(rows ? cut : std::min(cut, line - column), hi - from);
       for (std::size_t i = 0; i < tree.nodes.size(); ++i) {
         const Node& node = tree.nodes[i];
+        if (!node.loop) {
+          fetch(static_cast<std::size_t>(node.in[0].at), row, column, n, place[i] < 0 ? at(to, out, row, column) : slot(place[i]));
+          if (const int now = std::fetestexcept(kFlags)) {
+            seen[i] |= now;
+            std::feclearexcept(kFlags);
+          }
+          continue;
+        }
         char* args[kMaxArgs];
         npy_intp by[kMaxArgs];
         for (int k = 0; k < node.nin; ++k) {
@@ -353,24 +374,15 @@ struct Plan {
             by[k] = 0;
             continue;
           }
-          char* data = PyArray_BYTES(leaf.array);
           const int to_slot = fetched[i][static_cast<std::size_t>(k)];
           if (to_slot < 0) {
-            args[k] = at(data, steps[j], row, column);
+            args[k] = at(PyArray_BYTES(leaf.array), steps[j], row, column);
             by[k] = rows ? leaf.size : steps[j][inner];
             continue;
           }
           args[k] = slot(to_slot);
           by[k] = leaf.wanted;
-          if (!rows || dense[j]) {
-            leaf.gather(at(data, steps[j], row, column), 0, 1, rows ? leaf.size : steps[j][inner], n, args[k]);
-          } else {
-            char* o = args[k];
-            stretches(row, n / line, [&](npy_intp first, npy_intp many) {
-              leaf.gather(at(data, steps[j], first, 0), steps[j][inner - 1], many, steps[j][inner], line, o);
-              o += many * line * leaf.wanted;
-            });
-          }
+          fetch(j, row, column, n, args[k]);
         }
         const bool last = i + 1 == tree.nodes.size(), direct = place[i] < 0;
         args[node.nin] = direct ? at(to, out, row, column) : slot(place[i]);
@@ -410,7 +422,7 @@ bool evaluate(const Tree& tree, PyArrayObject* result) {
   const Plan plan(tree, result);
   std::array<std::atomic<int>, kNodes> raised{};
   double worth = 0;
-  for (const Node& n : tree.nodes) worth += static_cast<double>(tree.total) / static_cast<double>(n.loop->grain.load(std::memory_order_relaxed));
+  for (const Node& n : tree.nodes) worth += static_cast<double>(tree.total) / static_cast<double>(n.loop ? n.loop->grain.load(std::memory_order_relaxed) : npy_intp{1} << 16);
   const npy_intp unit = plan.rows || plan.lines() >= 4 * threads() ? plan.line : 64;
   const npy_intp units = tree.total / unit;
   npy_intp pieces = threads() < 2 || is_inline() ? 1 : std::clamp<npy_intp>(static_cast<npy_intp>(worth), 1, 3 * threads());
@@ -428,7 +440,7 @@ bool evaluate(const Tree& tree, PyArrayObject* result) {
   g_ran += static_cast<npy_intp>(tree.nodes.size());
   for (std::size_t i = 0; i < tree.nodes.size(); ++i) {
     const int flags = numpys_flags(raised[i]);
-    if (flags && PyUFunc_GiveFloatingpointErrors(tree.nodes[i].ufunc->name, flags) < 0) return false;
+    if (flags && PyUFunc_GiveFloatingpointErrors(tree.nodes[i].loop ? tree.nodes[i].ufunc->name : "cast", flags) < 0) return false;
   }
   return true;
 }
@@ -646,6 +658,40 @@ PyObject* chained(const Call& c) {
     Py_DECREF(result);
     return nullptr;
   }
+  return reinterpret_cast<PyObject*>(result);
+}
+
+PyObject* chained_cast(PyArrayObject* a, int type, PyObject* method, PyObject* const* args, Py_ssize_t count) {
+  const npy_intp total = PyArray_SIZE(a);
+  if (total < g_least || PyArray_NDIM(a) > kAxes || PyArray_NDIM(a) == 0 || !PyArray_ISALIGNED(a) || !PyArray_ISNOTSWAPPED(a) || !goes_row_by_row(a)) return nullptr;
+  const Gather turn = gather_of(PyArray_TYPE(a), type);
+  if (!turn || !is_method_passed_on(method, reinterpret_cast<PyObject*>(a), args, count)) return nullptr;
+  if (t_waiting) drop_lost();
+  auto tree = std::make_unique<Tree>();
+  tree->ndim = PyArray_NDIM(a);
+  std::copy_n(PyArray_DIMS(a), tree->ndim, tree->shape.begin());
+  tree->total = total;
+  Leaf leaf;
+  leaf.gather = turn;
+  leaf.size = PyArray_ITEMSIZE(a);
+  leaf.wanted = size_of(type);
+  leaf.convert = true;
+  for (int d = 0; d < tree->ndim; ++d) leaf.steps[static_cast<std::size_t>(d)] = PyArray_DIM(a, d) == 1 ? 0 : PyArray_STRIDE(a, d);
+  auto* result = reinterpret_cast<PyArrayObject*>(PyArray_SimpleNew(tree->ndim, PyArray_DIMS(a), type));
+  if (!result) return nullptr;
+  leaf.array = a;
+  Py_INCREF(a);
+  tree->leaves.push_back(leaf);
+  Node node;
+  node.nin = 1;
+  node.size = leaf.wanted;
+  node.in[0] = {true, 0, nullptr, 0};
+  tree->nodes.push_back(node);
+  tree->result = result;
+  Py_INCREF(result);
+  held().push_back(std::move(tree));
+  t_waiting = true;
+  ++g_held;
   return reinterpret_cast<PyObject*>(result);
 }
 

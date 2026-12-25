@@ -31,10 +31,6 @@ class Nonzero {
   std::vector<i64> before_;
 };
 
-// out[i] = pick[i] ? x[i] : y[i]
-template <class T>
-void choose(const bool* pick, const T* x, const T* y, i64 n, T* out);
-
 void cumsum(const i64* v, i64 n, i64* out);
 
 }  // namespace turbo

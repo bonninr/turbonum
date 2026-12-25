@@ -24,6 +24,9 @@ _COUNT = np.dtype(np.intp).num
 MOST_POINTS = 4       # to look among, for each item looked up: they are read once first
 
 
+DONE = object()  # what a kernel gives for a function that returns nothing
+
+
 def _solid(x) -> bool:
     return type(x) is np.ndarray and x.size >= MIN_LONG and x.flags.c_contiguous and x.flags.aligned
 
@@ -153,12 +156,33 @@ def nonzero(original, a):
 def where(original, condition, *choices):
     if not choices:
         return nonzero(original, condition)
-    x, y = choices
-    if not _large(x) or not _large(y) or not _solid(condition) or condition.dtype.num != _BOOL:
+    if len(choices) != 2 or not _solid(condition) or condition.dtype.num != _BOOL or _core.threads() < 2 or split.in_worker():
         return None
-    if x.ndim != 1 or not x.shape == y.shape == condition.shape or x.dtype.num != y.dtype.num:
+    dtype = None
+    for v in choices:
+        if type(v) is np.ndarray:
+            if v.shape != condition.shape or v.dtype.kind not in "biufc" or v.dtype.metadata is not None:
+                return None
+        elif type(v) not in (int, float, bool):
+            return None
+    dtype = np.result_type(*choices)
+    if dtype.kind not in "biufc" or dtype.itemsize > 16 or condition.size * dtype.itemsize < MIN_BYTES // 4:
         return None
-    return _core.choose(condition, x, y)
+    if dtype.char in "fF" and any(type(v) is float and v - v == 0 and abs(v) > 3.4e38 for v in choices):
+        return None  # does not fit, and numpy says so
+    x, y = (np.asarray(v, dtype) for v in choices)
+    return _core.choose_any(condition, x, y)
+
+
+def concatenate(original, arrays, axis=0, out=None, *, dtype=None, casting="same_kind"):
+    if type(arrays) not in (list, tuple) or type(axis) is not int or out is not None or dtype is not None or casting != "same_kind":
+        return None
+    return _core.concatenate(arrays, axis)
+
+
+def copyto(original, dst, src, casting="same_kind", where=True):
+    # numpy's own functions for new arrays full of one number call it like this
+    return DONE if casting == "unsafe" and where is True and type(dst) is np.ndarray and _core.fill_with(dst, src) else None
 
 
 def cumsum(original, a, axis=None):

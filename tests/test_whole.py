@@ -372,3 +372,74 @@ def test_lexsort(seed):
             keys[0] = keys[0].astype("f8")
         both(np.lexsort, [tuple(keys)], [k.dtype for k in keys])
         both(lambda k: np.lexsort(k, axis=0), [list(keys)], [k.dtype for k in keys])
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_copies(seed):
+    r = np.random.default_rng(seed)
+    done = _core.copies()
+    for _ in range(14):
+        kind = r.choice(list("fdfdbBhiIlFD?") + ["M8[s]", "m8[ms]"])
+        plain = kind if len(kind) == 1 else "l"
+        x = lay(r, _shape(r, 15, 21), plain)
+        if len(kind) > 1:
+            x = np.abs(x).astype("i8").view(kind) if x.flags.c_contiguous else x.astype("i8").astype(kind)
+        y = lay(r, x.shape, plain).astype(kind)
+        axis, step = int(r.integers(-x.ndim, x.ndim)), int(r.choice([1, 1, 2, -1]))
+
+        def put(a, b):
+            out = np.zeros([d * abs(step) + 1 for d in a.shape], a.dtype)
+            out[tuple(slice(None, d * step, step) if step > 0 else slice(None, 0, step) for d in a.shape)] = a[tuple(slice(None) for _ in a.shape)]
+            out[..., :1] = 5 if a.dtype.kind != "M" else np.datetime64(5, "s")
+            out[...] = 1 if a.dtype.kind != "M" else np.datetime64(5, "s")
+            return out
+
+        def parts(a, b):
+            out = np.zeros((2, *a.shape), a.dtype)
+            out[1] = a
+            out[0, ...] = b
+            out[:, None][:1, 0] = a
+            return out
+
+        def onto_itself(a, b):
+            out = a.copy()
+            out[1:] = out[:-1].copy()
+            out[1:] = out[:-1]
+            out[1:] += out[1:] if a.dtype.kind in "iufcb" and a.dtype.kind != "b" else 0
+            return out
+
+        calls = [
+            lambda a, b: a.copy(), lambda a, b: a.T.copy(), lambda a, b: a.copy("F"), lambda a, b: np.concatenate([a, b], axis), lambda a, b: np.concatenate((a, b, a)),
+            lambda a, b: np.stack([a, b], axis), lambda a, b: np.vstack([a, b]), lambda a, b: np.append(a, b), parts, lambda a, b: np.insert(a.ravel(), 1, a.ravel()[0]),
+            lambda a, b: np.full(a.shape, 3), lambda a, b: np.ones(a.shape, a.dtype) if a.dtype.kind != "M" else a, lambda a, b: np.full(a.shape, 2.5, "f4"), lambda a, b: np.full_like(a, a.ravel()[0]),
+            lambda a, b: np.concatenate([a, b.astype("f8") if b.dtype.kind in "iuf" else b], axis), lambda a, b: np.concatenate([a, a[:1, ...]]),
+        ]
+        if x.dtype.kind not in "Mm":
+            calls += [put, onto_itself]
+        for i, call in enumerate(calls):
+            both(call, [x, y], (i, kind, x.shape, x.strides, axis, step))
+    assert _core.copies() > done
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_where(seed):
+    r = np.random.default_rng(seed)
+    for _ in range(25):
+        shape = _shape(r, 16, 20)
+        pick = r.random(shape) < r.choice([0, 0.1, 0.5, 1])
+        one = [lay(r, shape, r.choice(list("fdfdbBhiIlFD?")), 0 if r.random() < 0.8 else 0.3), 1, -1, 0.5, 300, True, -0.0, float("nan"), float("inf"), 1e300, np.float32(3), 2**40]
+        x, y = (one[0] if r.random() < 0.5 else one[int(r.integers(len(one)))] for _ in range(2))
+        if r.random() < 0.3:
+            y = lay(r, shape, r.choice(list("fdil")), 0)
+        both(lambda p, a, b: np.where(p, a, b), [pick, x, y], (x if np.ndim(x) == 0 else x.dtype, y if np.ndim(y) == 0 else y.dtype, shape))
+
+
+@pytest.mark.parametrize("kind", ["f8", "f4"])
+def test_running_lines(kind):
+    r = np.random.default_rng(1)
+    for shape in ((100_000,), (3, 40_000), (1001, 97), (30, 5, 3000)):
+        for special in ([], [np.inf], [np.nan], [np.inf, -np.inf], [1e38, 1e38]):
+            x = r.normal(0, 3, shape).astype(kind)
+            x.ravel()[r.integers(0, x.size, len(special))] = special
+            for call in (np.cumsum, np.cumprod, lambda a: np.cumsum(a, axis=-1), lambda a: a.cumprod(axis=-1), lambda a: np.maximum.accumulate(a, axis=-1), lambda a: a.cumsum(0)):
+                both(call, [x], (shape, special))

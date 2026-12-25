@@ -175,7 +175,13 @@ PyObject* astype(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObje
     if (arguments(kNames, args, count, names, all) && all[0] && !all[1] && !all[2] && !all[3] && (!all[4] || PyBool_Check(all[4]))) {
       PyArray_Descr* to = nullptr;
       if (PyArray_DescrConverter(all[0], &to) == NPY_SUCCEED && to) {
-        PyObject* made = all[4] == Py_False && to->type_num == PyArray_TYPE(a) ? nullptr : converted(a, to);
+        PyObject* made = nullptr;
+        if (count == 1 && !names && !PyDataType_ISBYTESWAPPED(to) && !PyDataType_METADATA(to)) made = chained_cast(a, to->type_num, g_astype.descriptor, args, count);
+        if (!made && waiting() && !settle_all()) {
+          Py_DECREF(to);
+          return nullptr;
+        }
+        if (!made && !(all[4] == Py_False && to->type_num == PyArray_TYPE(a))) made = converted(a, to);
         Py_DECREF(to);
         if (made || PyErr_Occurred()) return made;
       } else {
@@ -335,17 +341,47 @@ void widen(const char* in, char* out, npy_intp n) {
   }
 }
 
+// Running sums or products along up to four lines at once, whose first items
+// are written already. The last result stays in a register, where numpy's loop
+// waits for it to come back from memory. False if a line ends in NaN: which
+// one it is, is up to numpy's loop.
+template <class T, bool kTimes>
+bool along(const char* in, char* out, npy_intp n, npy_intp lines) {
+  const T* v = reinterpret_cast<const T*>(in);
+  T* to = reinterpret_cast<T*>(out);
+  const auto next = [](T a, T b) { return kTimes ? a * b : a + b; };
+  if (lines == 4) {
+    T a = to[0], b = to[n], c = to[2 * n], d = to[3 * n];
+    for (npy_intp i = 1; i < n; ++i) {
+      to[i] = a = next(a, v[i]);
+      to[n + i] = b = next(b, v[n + i]);
+      to[2 * n + i] = c = next(c, v[2 * n + i]);
+      to[3 * n + i] = d = next(d, v[3 * n + i]);
+    }
+    return a == a && b == b && c == c && d == d;
+  }
+  bool fine = true;
+  for (npy_intp l = 0; l < lines; ++l, v += n, to += n) {
+    T a = to[0];
+    for (npy_intp i = 1; i < n; ++i) to[i] = a = next(a, v[i]);
+    fine = fine && a == a;
+  }
+  return fine;
+}
+
 PyObject* accumulated(PyObject* self, PyArrayObject* a, PyObject* axis) {
   const int ndim = PyArray_NDIM(a), type = PyArray_TYPE(a);
   const bool number = PyArray_ISINTEGER(a) || type == NPY_BOOL;
-  if (ndim < 2 || !(number || type == NPY_FLOAT || type == NPY_DOUBLE) || !PyArray_IS_C_CONTIGUOUS(a) || !PyArray_ISBEHAVED_RO(a)) return nullptr;
+  if (ndim < 1 || !(number || type == NPY_FLOAT || type == NPY_DOUBLE) || !PyArray_IS_C_CONTIGUOUS(a) || !PyArray_ISBEHAVED_RO(a)) return nullptr;
   const auto which = std::find(g_running.begin(), g_running.end(), self) - g_running.begin();
   if (which == 4) return nullptr;
   int k = 0;
   if (axis && !whole_number(axis, ndim, k)) return nullptr;
   const npy_intp n = PyArray_DIM(a, k), total = PyArray_SIZE(a), in_size = PyArray_ITEMSIZE(a);
   const npy_intp pieces_wanted = share(total * std::max<npy_intp>(in_size, 8), 1 << 18);
-  if (pieces_wanted < 2 || n < 2) return nullptr;
+  // One line is one after the other, on one core.
+  const bool quick = which < 2 && !number;
+  if (n < 2 || (ndim == 1 ? !quick : pieces_wanted < 2)) return nullptr;
   npy_intp outer = 1, inner = 1;
   for (int i = 0; i < ndim; ++i)
     if (i != k) (i < k ? outer : inner) *= PyArray_DIM(a, i);
@@ -395,6 +431,19 @@ PyObject* accumulated(PyObject* self, PyArrayObject* a, PyObject* axis) {
         // Lines side by side, as many as stay in the cache, a step of all at a time.
         const npy_intp o = j / inner, c = j % inner, some = inner == 1 ? 1 : std::min({npy_intp{1024}, hi - j, inner - c});
         char *from = in + (o * n * inner + c) * in_size, *to = out + (o * n * inner + c) * out_size;
+        if (inner == 1 && quick) {
+          const npy_intp many = std::min<npy_intp>(4, hi - j);
+          for (npy_intp l = 0; l < many; ++l) std::memcpy(to + l * n * out_size, from + l * n * in_size, static_cast<std::size_t>(out_size));
+          const bool fine = type == NPY_DOUBLE ? (which ? along<double, true>(from, to, n, many) : along<double, false>(from, to, n, many))
+                                               : (which ? along<float, true>(from, to, n, many) : along<float, false>(from, to, n, many));
+          for (npy_intp l = 0; l < many && !fine; ++l) {
+            char* args[3] = {to + l * n * out_size, from + (l * n + 1) * in_size, to + (l * n + 1) * out_size};
+            const npy_intp steps[3] = {out_size, in_size, out_size}, rest = n - 1;
+            loop->original(args, &rest, steps, data);
+          }
+          j += many;
+          continue;
+        }
         if (loop) std::memcpy(to, from, static_cast<std::size_t>(some * out_size));
         else start(from, to, some);
         if (inner == 1) {

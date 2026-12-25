@@ -53,6 +53,8 @@ UN = "exp log sqrt sin cos tanh abs absolute square negative floor isnan rint si
 def expr(names, depth):
     if depth == 0 or r.random() < .12: return leaf(names)
     x = r.random()
+    if x < .06:
+        return f"{pick(*names)}.astype({pick('np.float64', 'np.float32', 'float', 'np.int64', 'np.complex128', 'bool', 'np.uint8')})"
     if x < .7:
         op = pick(*BIN); return f"({expr(names, depth - 1)} {op} {expr(names, depth - 1) if op != '**' or r.random() < .2 else pick('2', '2', '0.5', '-1', '3', '0', '2.5')})"
     if x < .78: return f"({pick('-', '-', '~')}{expr(names, depth - 1)})"

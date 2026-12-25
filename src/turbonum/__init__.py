@@ -12,7 +12,8 @@ import functools
 import opcode
 
 import numpy as np
-from numpy._core import _methods, umath
+from numpy._core import _methods, multiarray, numeric, umath
+from numpy.lib import _function_base_impl
 
 from . import kernels, memory, randoms, split
 from . import _core
@@ -52,11 +53,13 @@ _REDUCTIONS = {
 _undo: list = []
 
 
-def _patch(module, name, fast):
+def _patch(module, name, fast, also=()):
     original = getattr(module, name)
     replacement = functools.wraps(original)(_routed(original, fast))
-    setattr(module, name, replacement)
-    _undo.append(lambda: setattr(module, name, original))
+    for place in (module, *also):
+        if getattr(place, name, None) is original:
+            setattr(place, name, replacement)
+            _undo.append(functools.partial(setattr, place, name, original))
 
 
 def _routed(original, fast):
@@ -67,7 +70,9 @@ def _routed(original, fast):
             found = fast(original, *args, **kwargs)
         except Exception:  # the original reports it
             found = None
-        return original(*args, **kwargs) if found is None else found
+        if found is None:
+            return original(*args, **kwargs)
+        return None if found is kernels.DONE else found
 
     at = 1 if fast is kernels.searchsorted else 0  # the argument whose size counts
     return Routed(original, large, at, kernels.MIN_LONG, fast is kernels.sort)
@@ -91,6 +96,14 @@ FUNCTIONS = {
     "roll": kernels.roll,
     "histogram": kernels.histogram,
     "lexsort": kernels.lexsort,
+    "concatenate": kernels.concatenate,
+    "copyto": kernels.copyto,
+}
+# Where numpy's own functions look for these.
+_ALSO = {
+    "searchsorted": (numeric,),
+    "concatenate": (numeric, multiarray, _function_base_impl),
+    "copyto": (numeric, multiarray),
 }
 
 
@@ -117,10 +130,11 @@ def install(keep: int = memory.KEEP) -> None:
     _undo.append(_core.give_back_indexing)
     _core.take_methods()
     _undo.append(_core.give_back_methods)
-    _core.take_generator(np.random.Generator, randoms.METHODS)
-    _undo.append(functools.partial(_core.give_back_generator, np.random.Generator))
+    _core.take_copy()
+    _undo.append(_core.give_back_copy)
+    _undo.append(randoms.take())
     for name, fast in FUNCTIONS.items():
-        _patch(np, name, fast)
+        _patch(np, name, fast, _ALSO.get(name, ()))
     if chains:  # results may be held back only if every operator is taken over
         _core.set_instructions(opcode.opmap, getattr(opcode, "_inline_cache_entries", {}))
         _undo.append(functools.partial(_core.set_instructions, {}, {}))
