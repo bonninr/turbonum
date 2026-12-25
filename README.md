@@ -13,7 +13,7 @@ Status: draft. Tested on Linux x64 with Python 3.13 and numpy 2.5.
 
 In a chain of operations, on Python 3.13:
 
-- Where two NaNs meet, which one is kept. Only the bits of the NaN show it, and only where the arrays lie in memory in different orders.
+- Where two NaNs meet, which one is kept: only the sign and the bits of the NaN show it.
 - A warning may come after that of a calculation with plain numbers in the same statement. Where an error ends the statement, warnings of its last operations are left out.
 - `(a < b) // c` of large booleans gives its result, where numpy reports a type error on some systems.
 
