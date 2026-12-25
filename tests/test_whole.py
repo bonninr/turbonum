@@ -191,3 +191,69 @@ def test_no_result_is_shared():
     turbonum.install()
     a, b = x[:, 1:] + 1, x[:, 1:] + 1
     assert a.flags.owndata and a.flags.writeable and not np.shares_memory(a, b)
+
+
+REDUCTIONS = {
+    "sum": np.sum,
+    "mean": np.mean,
+    "max": np.max,
+    "min": np.min,
+    "prod": np.prod,
+    "any": np.any,
+    "all": np.all,
+    "std": np.std,
+    "ptp": np.ptp,
+    "add.reduce": np.add.reduce,
+    "logical_or.reduce": np.logical_or.reduce,
+    "method sum": lambda x, **options: x.sum(**options),
+    "method mean": lambda x, **options: x.mean(**options),
+}
+
+
+@pytest.mark.parametrize("seed", range(24))
+def test_any_reduction(seed):
+    r = np.random.default_rng(seed)
+    names, taken = sorted(REDUCTIONS), _core.reductions()
+    for _ in range(80):
+        name, axes = names[r.integers(len(names))], int(r.integers(1, 6))
+        shape = [max(1, int(s)) for s in np.exp(r.dirichlet(np.ones(axes) * 0.7) * np.log(2 ** r.uniform(9, 19)))]
+        x = lay(r, shape, r.choice(list(KINDS) + ["f", "d"] * 6 + ["?"] * 2))
+        how, options = r.random(), {}
+        if how < 0.35:
+            options["axis"] = None
+        elif how < 0.75:
+            options["axis"] = int(r.integers(-axes, axes))
+        else:
+            options["axis"] = tuple(int(v) for v in r.permutation(axes)[: r.integers(1, axes + 1)])
+        if r.random() < 0.25:
+            options["keepdims"] = bool(r.random() < 0.8)
+        if r.random() < 0.1 and name in ("sum", "mean", "prod", "add.reduce", "method sum"):
+            options["dtype"] = r.choice(["f8", "f4", "i8", "i4"])
+        if r.random() < 0.05 and name in ("sum", "max", "min", "method sum"):
+            options["initial"] = 3
+        with np.errstate(all=r.choice(["warn", "ignore", "raise"], p=[0.7, 0.2, 0.1])):
+            both(REDUCTIONS[name], [x], (name, options, x.dtype, x.shape, x.strides), **options)
+    assert _core.reductions() > taken
+
+
+def test_reductions_that_go_on_to_numpy():
+    x = np.arange(100_000.0).reshape(100, 1000)
+    turbonum.install()
+    out = np.zeros(1000)
+    assert x.sum(axis=0, out=out) is out and out[1] == x[:, 1].sum()
+    assert np.sum(x, where=x < 3) == 3
+    assert np.add.reduce(x, 0, None, None, True).shape == (1, 1000)
+    assert np.add.reduce(x).shape == (1000,)
+    assert np.add.reduce(array=x, axis=1).shape == (100,)
+    assert type(x.sum()) is np.float64 and type(x.astype("f4").max()) is np.float32
+    with pytest.raises(np.exceptions.AxisError):
+        x.sum(axis=2)
+    with pytest.raises(ValueError, match="duplicate"):
+        x.sum(axis=(0, 0))
+    with pytest.raises(TypeError):
+        np.add.reduce()
+    with pytest.raises(TypeError):
+        np.add.reduce(x, nothing=1)
+    bound = np.add.reduce
+    turbonum.uninstall()
+    assert bound(x, None) == x.sum() and np.add.reduce(x, None) == x.sum()

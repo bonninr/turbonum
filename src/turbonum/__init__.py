@@ -11,9 +11,10 @@ from __future__ import annotations
 import functools
 
 import numpy as np
-from numpy._core import umath
+from numpy._core import _methods, umath
 
 from . import kernels, memory, split
+from . import _core
 from ._core import Routed, give_back, parallelize, restore, set_threads, take_over, threads
 
 __version__ = "0.2.0"
@@ -35,6 +36,16 @@ UFUNCS = {
         _COSTLY,
     ),
     **dict.fromkeys([*"floor_divide remainder fmod sqrt divide reciprocal".split(), *sorted(_LIGHT)], _CHEAP),
+}
+
+# Methods of arrays call these.
+_REDUCTIONS = {
+    "umr_sum": umath.add,
+    "umr_prod": umath.multiply,
+    "umr_maximum": umath.maximum,
+    "umr_minimum": umath.minimum,
+    "umr_any": umath.logical_or,
+    "umr_all": umath.logical_and,
 }
 
 _undo: list = []
@@ -92,6 +103,11 @@ def install(keep: int = memory.KEEP) -> None:
         _undo.append(functools.partial(restore, ufunc))
         take_over(ufunc, grain)
         _undo.append(functools.partial(give_back, ufunc))
+    _core.take_reductions()
+    _undo.append(_core.give_back_reductions)
+    for name, ufunc in _REDUCTIONS.items():
+        _undo.append(functools.partial(setattr, _methods, name, getattr(_methods, name)))
+        setattr(_methods, name, ufunc.reduce)
     for name, fast in FUNCTIONS.items():
         _patch(np, name, fast)
 

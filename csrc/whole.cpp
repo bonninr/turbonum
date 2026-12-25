@@ -20,7 +20,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cfenv>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
@@ -30,6 +29,7 @@
 
 #include "loop.h"
 #include "pool.h"
+#include "raised.h"
 
 namespace py = pybind11;
 
@@ -208,23 +208,6 @@ struct Iterators {  // one for each thread
   }
 };
 
-int numpys_flags(int raised) {
-  int f = 0;
-#ifdef FE_DIVBYZERO
-  if (raised & FE_DIVBYZERO) f |= NPY_FPE_DIVIDEBYZERO;
-#endif
-#ifdef FE_OVERFLOW
-  if (raised & FE_OVERFLOW) f |= NPY_FPE_OVERFLOW;
-#endif
-#ifdef FE_UNDERFLOW
-  if (raised & FE_UNDERFLOW) f |= NPY_FPE_UNDERFLOW;
-#endif
-#ifdef FE_INVALID
-  if (raised & FE_INVALID) f |= NPY_FPE_INVALID;
-#endif
-  return f;
-}
-
 // Calls taken over, and the reason why the last one was not: for tests.
 npy_intp g_taken = 0, g_reason = 0;
 
@@ -376,29 +359,20 @@ PyObject* whole(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* nam
       it = free.back();
       free.pop_back();
     }
-    std::fexcept_t before;
-    std::fegetexceptflag(&before, FE_ALL_EXCEPT);
-    std::feclearexcept(FE_ALL_EXCEPT);
-    char* message = nullptr;
-    if (NpyIter_ResetToIterIndexRange(it, lo, hi, &message) != NPY_SUCCEED) {
-      failed = true;
-    } else {
+    char* message = nullptr;  // asked for: without it, numpy would want the GIL to say what is wrong
+    watched(raised, [&] {
+      if (NpyIter_ResetToIterIndexRange(it, lo, hi, &message) != NPY_SUCCEED) {
+        failed = true;
+        return;
+      }
       char** at = NpyIter_GetDataPtrArray(it);
       const npy_intp* strides = NpyIter_GetInnerStrideArray(it);
       const npy_intp* size = NpyIter_GetInnerLoopSizePtr(it);
-      bool past = false;
       do {
-        if (goes_past(f, at, *size, strides, total)) {
-          run_past(f, at, *size, strides, r.data);
-          past = true;
-        } else {
-          run_piece(f, at, *size, strides, r.data);
-        }
+        if (goes_past(f, at, *size, strides, total)) run_past(f, at, *size, strides, r.data);
+        else run_piece(f, at, *size, strides, r.data);
       } while (next(it));
-      (void)past;
-    }
-    raised |= std::fetestexcept(FE_ALL_EXCEPT);
-    std::fesetexceptflag(&before, FE_ALL_EXCEPT);
+    });
     const std::lock_guard<std::mutex> hold(lock);
     free.push_back(it);
   });
