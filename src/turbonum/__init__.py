@@ -77,8 +77,8 @@ def _routed(original, fast, quick=""):
             return original(*args, **kwargs)
         return None if found is kernels.DONE else found
 
-    at = 1 if fast is kernels.searchsorted else 0  # the argument whose size counts
-    least = 1 << 8 if fast is kernels.dot else kernels.MIN_LONG
+    at = 1 if fast in (kernels.searchsorted, kernels.einsum) else 0  # the argument whose size counts
+    least = 1 << 8 if fast in (kernels.dot, kernels.einsum) else kernels.MIN_LONG
     return Routed(original, large, at, least, fast is kernels.sort, quick)
 
 
@@ -104,6 +104,7 @@ FUNCTIONS = {
     "correlate": kernels.correlate,
     "convolve": kernels.convolve,
     "dot": kernels.dot,
+    "einsum": kernels.einsum,
 }
 # Functions that C++ does alone, by the names it knows them by.
 QUICK = {name: name for name in "sum mean max amax min amin any all std var eye roll dot median".split()}

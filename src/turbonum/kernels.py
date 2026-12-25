@@ -382,3 +382,91 @@ def searchsorted(original, a, v, side="left", sorter=None):
     if v.ndim != 1 or not (a[1:] >= a[:-1]).all() or a[-1] != a[-1]:
         return None
     return split.rows(lambda part: original(a, part, side), v)
+
+
+MIN_SUMMED = 1 << 18  # products of an einsum, before it is worth threads
+_BUFFER = 8192        # items that numpy's iterator reads at a time
+
+
+def einsum(original, *args, **kwargs):
+    """Slices of the result on threads, each from numpy's own loops.
+
+    A sum is rounded as it is grouped, and numpy groups by the order in which
+    it walks the axes and by the lines it finds in memory. Only the outermost
+    axes are cut, where both stay as they are for the whole."""
+    if kwargs or len(args) < 3 or type(args[0]) is not str or split.in_worker():
+        return None
+    text, ops = args[0].replace(" ", ""), args[1:]
+    left, arrow, right = text.partition("->")
+    terms = left.split(",")
+    if len(terms) != len(ops) or not (left.replace(",", "") + right).isalpha() and right:
+        return None
+    if not arrow:
+        right = "".join(sorted(c for c in set(left) - {","} if left.count(c) == 1))
+    size = {}
+    for term, x in zip(terms, ops):
+        if type(x) is not np.ndarray or x.ndim != len(term) or len(set(term)) != len(term) or not term.isalpha():
+            return None
+        if x.dtype != ops[0].dtype or not x.dtype.isnative or x.dtype.kind not in "iufc" or not x.flags.aligned:
+            return None
+        for c, n in zip(term, x.shape):
+            if size.setdefault(c, n) != n:
+                return None
+    if len(set(right)) != len(right) or not set(right) <= size.keys() or len(size) > 12:
+        return None
+    total = 1
+    for n in size.values():
+        total *= n
+    if total < MIN_SUMMED:
+        return None
+    # The axes as numpy numbers them: those of the result, then the others by name.
+    names = right + "".join(sorted(size.keys() - set(right)))
+    walk = np.nditer(
+        [*ops, None],
+        flags=["multi_index", "reduce_ok"],
+        op_flags=[["readonly"]] * len(ops) + [["readwrite", "allocate"]],
+        op_axes=[[term.find(c) for c in names] for term in [*terms, right]],
+    )
+    made = walk.operands[-1]
+    order, left_over, rest = [], total, [c for c in names if size[c] > 1]
+    while rest:  # which axis is the outermost of the rest?
+        for c in rest:
+            walk.iterindex = left_over // size[c]
+            if walk.multi_index[names.index(c)] == 1 and sum(walk.multi_index) == 1:
+                break
+        else:
+            return None
+        order.append(c)
+        rest.remove(c)
+        left_over //= size[c]
+    steps = {c: [x.strides[t.index(c)] if c in t else 0 for t, x in zip([*terms, right], [*ops, made])] for c in order}
+
+    def joined(inner, outer, n):  # are two axes one line for the iterator?
+        return all(a * n == b for a, b in zip(steps[inner], steps[outer]))
+
+    cuts, inside, want = [], total, _core.threads()
+    for k, c in enumerate(order[:2]):
+        inside //= size[c]
+        count = min(size[c] // max(2, -(-_BUFFER // inside)), want)
+        if c not in right or count < 2:
+            if k == 0:
+                return None
+            break
+        ranges = [(size[c] * t // count, size[c] * (t + 1) // count) for t in range(count)]
+        if k and any(joined(c, order[0], n) for n in {size[c], *(hi - lo for lo, hi in ranges)}):
+            break
+        cuts.append((c, ranges))
+        want = -(-want // count)
+        if want < 2:
+            break
+
+    def job(*ranges):
+        at = {c: slice(*r) for (c, _), r in zip(cuts, ranges)}
+        found = original(text, *(x[tuple(at.get(c, slice(None)) for c in t)] for t, x in zip(terms, ops)))
+        made[tuple(at.get(c, slice(None)) for c in right)] = found
+
+    first = cuts[0][1]
+    second = cuts[1][1] if len(cuts) > 1 else [None]
+    if split.pieces(lambda a, b: job(a) if b is None else job(a, b), [(a, b) for a in first for b in second]) is None:
+        return None
+    return made
