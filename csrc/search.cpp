@@ -121,7 +121,7 @@ class Cells {
   }
 
   const i64 count_;
-  std::unique_ptr<u32[]> first_;
+  Room<u32> first_;
   i64 most_ = 0;
   bool keyed_ = false;
   std::conditional_t<Keys<T>::kReal, ByValue<T>, ByKey<T>> by_value_{};
@@ -161,7 +161,7 @@ bool search(const T* grid, i64 m, const T* v, i64 n, bool right, i64* out) {
   if (m < 1 || m >= i64{1} << 31 || !in_order(grid, m)) return false;
   const Cells<T> cells(grid, m);
   const i64 span = static_cast<i64>(std::bit_ceil(static_cast<u64>(cells.most_items()) + 1)) - 1;
-  std::unique_ptr<T[]> longer;
+  Room<T> longer;
   if (span > m) {
     longer = room<T>(m + span);
     std::copy(grid, grid + m, longer.get());

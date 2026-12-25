@@ -453,7 +453,7 @@ class Buckets {
   int count_ = 0;
   CellMap<T> map_;
   bool exact_ = false, split_equal_ = false;
-  std::unique_ptr<std::uint16_t[]> id_;  // of the cell, or of the part
+  Room<std::uint16_t> id_;  // of the cell, or of the part
   std::vector<std::uint16_t> bucket_;    // of the cell
   std::vector<u32> first_cell_;          // of the bucket
   std::vector<char> single_;             // whether the bucket has one value

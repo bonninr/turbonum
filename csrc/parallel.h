@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <type_traits>
 
+#include "memory.h"
 #include "pool.h"
 
 namespace turbo {
@@ -42,10 +44,22 @@ void run_ranges(int tasks, i64 n, F&& f) {
   run_checked(tasks, [&](int t) { f(t, n * t / tasks, n * (t + 1) / tasks); });
 }
 
-// Memory left as it is: the thread that writes a page first gets it.
+struct BringBack {
+  std::size_t bytes = 0;
+  void operator()(void* p) const { bring_back(p, bytes); }
+};
 template <class T>
-std::unique_ptr<T[]> room(i64 n) {
-  return std::make_unique_for_overwrite<T[]>(static_cast<std::size_t>(n));
+using Room = std::unique_ptr<T[], BringBack>;
+
+// Memory for n items, left as it is. Blocks go round: to have the system clear
+// new pages would take longer than many a kernel.
+template <class T>
+Room<T> room(i64 n) {
+  static_assert(std::is_trivially_destructible_v<T>);
+  const std::size_t bytes = static_cast<std::size_t>(n) * sizeof(T);
+  void* p = borrow(bytes);
+  if (!p) throw std::bad_alloc();
+  return Room<T>(static_cast<T*>(p), BringBack{bytes});
 }
 
 }  // namespace turbo

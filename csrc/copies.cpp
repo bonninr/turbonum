@@ -89,7 +89,7 @@ void copy_lines(char* to, const char* from, npy_intp lines, npy_intp n, const Wa
     return;
   }
   // In tiles: where one side walks along lines, the other one jumps.
-  const npy_intp tile = 64 / std::min<npy_intp>(kSize, 8) * 2;
+  const npy_intp tile = lines == 1 ? std::max<npy_intp>(n, 1) : 64 / std::min<npy_intp>(kSize, 8) * 2;
   for (npy_intp i = 0; i < n; i += tile) {
     const npy_intp end = std::min(n, i + tile);
     for (npy_intp l = 0; l < lines; ++l) {

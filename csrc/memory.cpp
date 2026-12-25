@@ -3,7 +3,7 @@
 // The first touch of a fresh page costs a page fault: for an array of a few
 // MiB more than most operations on it, and the threads of one process wait
 // for each other there. The handler hands a freed block out again for a
-// request of the same rounded size. Real allocation, and everything small,
+// request of about the same size. Real allocation, and everything small,
 // goes to the handler that was active before. numpy has an official call for
 // this (PyDataMem_SetHandler).
 #include "memory.h"
@@ -23,6 +23,13 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
+#if !defined(_WIN32)
+#include <pthread.h>
+#endif
+
 namespace py = pybind11;
 
 namespace turbo {
@@ -35,6 +42,7 @@ constexpr std::size_t kLine = 64;  // blocks start a cache line
 struct Block {
   void* base;        // what the handler before ours returned
   std::size_t room;  // usable bytes from the cache line on
+  bool plain;        // from the C library, for a kernel: no handler knows it
 };
 struct Kept {
   void* user;
@@ -55,7 +63,14 @@ struct State {
 
 // Never destroyed: arrays may be freed while the interpreter shuts down.
 State& state() {
-  static State* s = new State;
+  static State* s = [] {
+    static State* made = new State;
+#if !defined(_WIN32)
+    // Kernels come here without the GIL: a child must not get the lock closed.
+    pthread_atfork([] { made->lock.lock(); }, [] { made->lock.unlock(); }, [] { made->lock.unlock(); });
+#endif
+    return made;
+  }();
   return *s;
 }
 
@@ -63,37 +78,53 @@ bool large(std::size_t size) { return size >= kLeast && size <= kMost; }
 std::size_t rounded(std::size_t size) { return (size + 4095) & ~std::size_t{4095}; }
 
 void release(State& s, const std::vector<Kept>& drop) {
-  for (const Kept& k : drop) s.next.free(s.next.ctx, k.block.base, k.block.room + kLine);
+  for (const Kept& k : drop) {
+    if (k.block.plain) std::free(k.block.base);
+    else s.next.free(s.next.ctx, k.block.base, k.block.room + kLine);
+  }
 }
 
 // Sets `reused` if the block has been used before.
-void* give(std::size_t size, bool zero, bool& reused) {
+void* give(std::size_t size, bool zero, bool plain, bool& reused) {
   State& s = state();
   const std::size_t room = rounded(size);
   {
     std::lock_guard<std::mutex> guard(s.lock);
-    for (std::size_t i = s.kept.size(); i-- > 0;) {
-      if (s.kept[i].block.room != room) continue;
+    // The smallest that is large enough and not much too large; of those the last one freed.
+    std::size_t i = s.kept.size();
+    for (std::size_t j = s.kept.size(); j-- > 0;) {
+      const std::size_t has = s.kept[j].block.room;
+      if ((plain && !s.kept[j].block.plain) || has < room) continue;
+      if (has - room <= room / 8 && (i == s.kept.size() || has < s.kept[i].block.room)) i = j;
+    }
+    if (i < s.kept.size()) {
       const Kept k = s.kept[i];
       s.live.emplace(k.user, k.block);
       s.kept.erase(s.kept.begin() + static_cast<std::ptrdiff_t>(i));
-      s.kept_bytes -= room;
+      s.kept_bytes -= k.block.room;
       reused = true;
       return k.user;
     }
   }
   reused = false;
-  void* base = zero ? s.next.calloc(s.next.ctx, 1, room + kLine) : s.next.malloc(s.next.ctx, room + kLine);
+  void* base = plain ? std::malloc(room + kLine) : zero ? s.next.calloc(s.next.ctx, 1, room + kLine) : s.next.malloc(s.next.ctx, room + kLine);
   if (!base) return nullptr;
+#if defined(__linux__)
+  if (plain && room >= std::size_t{4} << 20) {  // as numpy does for its own
+    const auto page = (reinterpret_cast<std::uintptr_t>(base) + 4095) & ~std::uintptr_t{4095};
+    madvise(reinterpret_cast<void*>(page), room - 4096, MADV_HUGEPAGE);
+  }
+#endif
   const auto at = reinterpret_cast<std::uintptr_t>(base);
   void* user = reinterpret_cast<void*>((at + kLine - 1) & ~(kLine - 1));
   std::lock_guard<std::mutex> guard(s.lock);
-  s.live.emplace(user, Block{base, room});
+  s.live.emplace(user, Block{base, room, plain});
   return user;
 }
 
-// Takes a block back. False if it is not one of ours.
-bool take(void* user) {
+// Takes a block back. False if it is not one of ours. A kernel has only plain
+// ones and makes room among them: handlers may want the GIL.
+bool take(void* user, bool kernel = false) {
   if (reinterpret_cast<std::uintptr_t>(user) & (kLine - 1)) return false;  // spares most small blocks the lock
   State& s = state();
   std::vector<Kept> drop;
@@ -106,14 +137,21 @@ bool take(void* user) {
     if (block.room > s.limit) {
       drop.push_back({user, block});
     } else {
-      std::size_t old = 0;
-      while (s.kept_bytes + block.room > s.limit) {
-        s.kept_bytes -= s.kept[old].block.room;
-        drop.push_back(s.kept[old++]);
+      for (auto old = s.kept.begin(); s.kept_bytes + block.room > s.limit && old != s.kept.end();) {
+        if (kernel && !old->block.plain) {
+          ++old;
+          continue;
+        }
+        s.kept_bytes -= old->block.room;
+        drop.push_back(*old);
+        old = s.kept.erase(old);
       }
-      s.kept.erase(s.kept.begin(), s.kept.begin() + static_cast<std::ptrdiff_t>(old));
-      s.kept.push_back({user, block});
-      s.kept_bytes += block.room;
+      if (s.kept_bytes + block.room <= s.limit) {
+        s.kept.push_back({user, block});
+        s.kept_bytes += block.room;
+      } else {
+        drop.push_back({user, block});
+      }
     }
   }
   release(s, drop);
@@ -123,7 +161,7 @@ bool take(void* user) {
 void* keep_malloc(void*, std::size_t size) {
   State& s = state();
   bool reused;
-  return large(size) ? give(size, false, reused) : s.next.malloc(s.next.ctx, size);
+  return large(size) ? give(size, false, false, reused) : s.next.malloc(s.next.ctx, size);
 }
 
 void clear(void* p, std::size_t size) {
@@ -140,7 +178,7 @@ void* keep_calloc(void*, std::size_t count, std::size_t each) {
   State& s = state();
   if ((each && count > SIZE_MAX / each) || !large(count * each)) return s.next.calloc(s.next.ctx, count, each);
   bool reused;
-  void* p = give(count * each, true, reused);
+  void* p = give(count * each, true, false, reused);
   if (p && reused) clear(p, count * each);
   return p;
 }
@@ -161,7 +199,7 @@ void* keep_realloc(void* ctx, void* p, std::size_t size) {
     if (found != s.live.end()) room = found->second.room;
   }
   if (!room) return s.next.realloc(s.next.ctx, p, size);  // small so far: stays with its handler
-  if (size <= room && rounded(size) == room) return p;
+  if (size <= room && room - size <= room / 8 + 4096) return p;
   void* to = keep_malloc(ctx, size);
   if (!to) return nullptr;
   std::memcpy(to, p, std::min(room, size));
@@ -236,6 +274,16 @@ void release_memory() {
 }
 
 }  // namespace
+
+void* borrow(std::size_t bytes) {
+  bool reused;
+  return large(bytes) ? give(bytes, false, true, reused) : std::malloc(std::max<std::size_t>(bytes, 1));
+}
+
+void bring_back(void* p, std::size_t bytes) {
+  if (!large(bytes)) std::free(p);
+  else take(p, true);
+}
 
 void add_memory(py::module_& m) {
   m.def("keep_memory", &keep_memory, py::arg("limit"));

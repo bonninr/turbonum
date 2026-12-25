@@ -69,12 +69,12 @@ class Unique {
   std::vector<Group> groups_;
   std::vector<std::vector<u32>> number_;
   std::vector<i64> cell_number_;  // of the value in a cell, where each cell has one
-  std::unique_ptr<u32[]> code_;
+  Room<u32> code_;
   // Many: the values in order, or the keys in order and their rows.
   const T* sorted_ = nullptr;
   std::unique_ptr<Buckets<T>> buckets_;
-  std::unique_ptr<U[]> keys_;
-  std::unique_ptr<u64[]> records_;
+  Room<U> keys_;
+  Room<u64> records_;
   std::vector<i64> before_;  // distinct values in the buckets before
 };
 
