@@ -494,6 +494,25 @@ PyObject* accumulate(PyObject* self, PyObject* const* args, Py_ssize_t count, Py
   return g_accumulate.pass_on(self, args, count, names);
 }
 
+// ---- dot ----
+
+PyObject* g_matmul = nullptr;
+
+PyObject* dot(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names);
+Method g_dot{"dot", &dot};
+
+// Of whole numbers of one type: the sums of numpy.matmul, which has a kernel.
+PyObject* dot(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  if (count == 1 && !names && PyArray_CheckExact(self) && PyArray_CheckExact(args[0])) {
+    auto *a = reinterpret_cast<PyArrayObject*>(self), *b = reinterpret_cast<PyArrayObject*>(args[0]);
+    const int type = PyArray_TYPE(a);
+    if (PyArray_NDIM(a) == 2 && PyArray_NDIM(b) == 2 && type == PyArray_TYPE(b) && (PyTypeNum_ISINTEGER(type) || type == NPY_BOOL) &&
+        PyArray_DIM(a, 1) == PyArray_DIM(b, 0) && static_cast<double>(PyArray_SIZE(a)) * static_cast<double>(PyArray_DIM(b, 1)) >= 4096)
+      return PyObject_CallFunctionObjArgs(g_matmul, self, args[0], nullptr);
+  }
+  return g_dot.pass_on(self, args, count, names);
+}
+
 // ---- roll ----
 
 // A copy of `a` moved along `axes` by `shifts`; None for what is numpy's to do.
@@ -581,10 +600,12 @@ void add_methods(py::module_& m) {
       const py::object umath = py::module_::import("numpy._core.umath");
       const std::array<const char*, 4> names{"add", "multiply", "maximum", "minimum"};
       for (std::size_t i = 0; i < 4; ++i) g_running[i] = py::object(umath.attr(names[i])).release().ptr();
+      g_matmul = py::object(umath.attr("matmul")).release().ptr();
     }
     g_astype.take(&PyArray_Type);
     g_argmin.take(&PyArray_Type);
     g_argmax.take(&PyArray_Type);
+    g_dot.take(&PyArray_Type);
     g_accumulate.take(&PyUFunc_Type);
     for (Method& method : g_reduced) method.take(&PyArray_Type);
   });
@@ -592,6 +613,7 @@ void add_methods(py::module_& m) {
     g_astype.give_back(&PyArray_Type);
     g_argmin.give_back(&PyArray_Type);
     g_argmax.give_back(&PyArray_Type);
+    g_dot.give_back(&PyArray_Type);
     g_accumulate.give_back(&PyUFunc_Type);
     for (Method& method : g_reduced) method.give_back(&PyArray_Type);
   });

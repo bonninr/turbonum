@@ -414,5 +414,6 @@ PYBIND11_MODULE(_core, m) {
   turbo::add_chain(m);
   turbo::add_random(m);
   turbo::add_copies(m);
+  turbo::add_product(m);
   m.attr("api") = py::capsule(&kApi, turbo::Api::kName);
 }

@@ -36,12 +36,14 @@ namespace turbo {
 namespace {
 
 constexpr std::size_t kLeast = std::size_t{1} << 18;  // smaller blocks are not kept
-constexpr std::size_t kMost = SIZE_MAX - (std::size_t{1} << 16);
+constexpr std::size_t kMost = SIZE_MAX - (std::size_t{1} << 22);
 constexpr std::size_t kLine = 64;  // blocks start a cache line
+constexpr std::size_t kHuge = std::size_t{2} << 20, kLeastHuge = std::size_t{4} << 20;  // large ones a page of 2 MiB, where there are such
 
 struct Block {
   void* base;        // what the handler before ours returned
-  std::size_t room;  // usable bytes from the cache line on
+  std::size_t room;  // usable bytes from its start on
+  std::size_t size;  // asked for
   bool plain;        // from the C library, for a kernel: no handler knows it
 };
 struct Kept {
@@ -80,7 +82,7 @@ std::size_t rounded(std::size_t size) { return (size + 4095) & ~std::size_t{4095
 void release(State& s, const std::vector<Kept>& drop) {
   for (const Kept& k : drop) {
     if (k.block.plain) std::free(k.block.base);
-    else s.next.free(s.next.ctx, k.block.base, k.block.room + kLine);
+    else s.next.free(s.next.ctx, k.block.base, k.block.size);
   }
 }
 
@@ -107,18 +109,19 @@ void* give(std::size_t size, bool zero, bool plain, bool& reused) {
     }
   }
   reused = false;
-  void* base = plain ? std::malloc(room + kLine) : zero ? s.next.calloc(s.next.ctx, 1, room + kLine) : s.next.malloc(s.next.ctx, room + kLine);
+  const std::size_t line = room >= kLeastHuge ? kHuge : kLine, all = room + line;
+  void* base = plain ? std::malloc(all) : zero ? s.next.calloc(s.next.ctx, 1, all) : s.next.malloc(s.next.ctx, all);
   if (!base) return nullptr;
 #if defined(__linux__)
-  if (plain && room >= std::size_t{4} << 20) {  // as numpy does for its own
+  if (plain && room >= kLeastHuge) {  // as numpy does for its own
     const auto page = (reinterpret_cast<std::uintptr_t>(base) + 4095) & ~std::uintptr_t{4095};
     madvise(reinterpret_cast<void*>(page), room - 4096, MADV_HUGEPAGE);
   }
 #endif
   const auto at = reinterpret_cast<std::uintptr_t>(base);
-  void* user = reinterpret_cast<void*>((at + kLine - 1) & ~(kLine - 1));
+  void* user = reinterpret_cast<void*>((at + line - 1) & ~(line - 1));
   std::lock_guard<std::mutex> guard(s.lock);
-  s.live.emplace(user, Block{base, room, plain});
+  s.live.emplace(user, Block{base, room, all, plain});
   return user;
 }
 

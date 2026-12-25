@@ -456,3 +456,51 @@ def test_sliding_sums(seed):
             for f in (np.convolve, np.correlate):
                 both(lambda a, b: f(a, b, mode), [x, y], (n, m, kind, other, mode, f.__name__))
                 both(lambda a, b: f(b, a, mode), [x, y], (m, n, kind, other, mode, f.__name__))
+
+
+def _matrix(r, shape, kind, small):
+    if kind == "?":
+        x = r.random(shape) < r.choice([0.01, 0.5])
+    elif kind in "fdFD":
+        x = r.normal(0, 3, shape).astype(kind)
+        if r.random() < 0.2:
+            x.ravel()[r.integers(0, x.size, 3)] = [np.inf, np.nan, 1e38]
+    else:
+        info = np.iinfo(kind)
+        lo, hi = (max(info.min, -100), min(info.max, 100)) if small else (info.min, info.max)
+        x = r.integers(lo, hi, shape, dtype=kind, endpoint=True)
+    how = r.integers(5)
+    if how == 1:
+        x = np.asfortranarray(x)
+    elif how == 2:
+        x = np.repeat(np.repeat(x, 2, -1), 2, -2)[..., ::2, ::2]
+    elif how == 3:
+        x = x[..., ::-1, :]
+    elif how == 4:
+        x = np.swapaxes(np.swapaxes(x, -1, -2).copy(), -1, -2)
+    return x
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_products(seed):
+    r, done = np.random.default_rng(seed), _core.products()
+    for _ in range(40):
+        m, k, n = (int(np.exp(r.uniform(0, np.log(90)))) for _ in range(3))
+        if r.random() < 0.15:
+            k = int(r.integers(250, 800))
+        kind = r.choice(list("?bBhHiIlLqQfdFD"))
+        other = kind if r.random() < 0.8 else r.choice(list("?bBhHiIlLqQ"))
+        stack = [(), (), (int(r.integers(1, 9)),), (3, 40), (int(r.integers(100, 3000)),)][r.integers(5)]
+        if np.prod(stack, dtype=int) * m * k * n > 4e7:
+            continue
+        a, b = _matrix(r, (*stack, m, k), kind, r.random() < 0.5), _matrix(r, (*(stack if r.random() < 0.7 else ()), k, n), other, r.random() < 0.5)
+        about = (a.shape, b.shape, kind, other, a.strides, b.strides)
+        both(lambda a, b: a @ b, [a, b], about)
+        if m > 1:
+            both(lambda a, b: np.matmul(a, b[..., 0, :, 0] if b.ndim > 2 else b[:, 0]), [a, b], about)
+        if not stack:
+            both(np.dot, [a, b], about)
+            both(lambda a, b: a.dot(b), [a, b], about)
+        if a.dtype == b.dtype:
+            both(lambda a, b: np.matmul(a, b, out=np.zeros((*stack, n, m), kind).swapaxes(-1, -2)), [a, b], about)
+    assert _core.products() > done

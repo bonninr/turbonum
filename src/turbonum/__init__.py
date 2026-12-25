@@ -75,7 +75,7 @@ def _routed(original, fast):
         return None if found is kernels.DONE else found
 
     at = 1 if fast is kernels.searchsorted else 0  # the argument whose size counts
-    least = 1 << 8 if fast is kernels.roll else kernels.MIN_LONG
+    least = 1 << 8 if fast in (kernels.roll, kernels.dot) else kernels.MIN_LONG
     return Routed(original, large, at, least, fast is kernels.sort)
 
 
@@ -101,6 +101,7 @@ FUNCTIONS = {
     "copyto": kernels.copyto,
     "correlate": kernels.correlate,
     "convolve": kernels.convolve,
+    "dot": kernels.dot,
 }
 # Where numpy's own functions look for these.
 _ALSO = {
@@ -133,6 +134,8 @@ def install(keep: int = memory.KEEP) -> None:
     _undo.append(_core.give_back_indexing)
     _core.take_methods()
     _undo.append(_core.give_back_methods)
+    _core.take_products(umath.matmul, True)
+    _undo.append(functools.partial(_core.take_products, umath.matmul, False))
     _core.take_copy()
     _undo.append(_core.give_back_copy)
     _undo.append(randoms.take())

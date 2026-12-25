@@ -20,6 +20,7 @@ MIN_PLACES = 1 << 19  # items to look through for those that are not zero
 MIN_WORK = 1 << 21    # products of a sliding sum
 MOST_SLID = 8192      # items that slide along; longer sums are cut by BLAS itself
 MIN_ROLLED = 1 << 10  # bytes; numpy takes some 10 us for a call
+MIN_DOT = 1 << 12     # products of whole numbers
 MIN_ITEMS = 1 << 17   # of an array, before its rows are shared out
 _TYPES = {np.dtype(c).num for c in "dfilqILQ"}  # C types: 'l' and 'q' may be the same size
 _BOOL = np.dtype(bool).num
@@ -323,6 +324,15 @@ def interp(original, x, xp, fp, left=None, right=None, period=None):
     ends = (float(fp[0] if left is None else left), float(fp[-1] if right is None else right))
     found = _core.interp(at, xp, fp, *ends, once)  # None if xp is not in order: numpy's search then depends on the item before
     return None if found is None else found.reshape(x.shape)
+
+
+def dot(original, a, b, out=None):
+    """Whole numbers: np.dot and np.matmul are the same sums."""
+    if out is not None or type(a) is not np.ndarray or type(b) is not np.ndarray or not a.ndim == b.ndim == 2:
+        return None
+    if a.dtype.kind not in "biu" or a.dtype != b.dtype or a.shape[1] != b.shape[0] or a.size * b.shape[1] < MIN_DOT:
+        return None
+    return np.matmul(a, b)
 
 
 def _slid(a, v, mode):
