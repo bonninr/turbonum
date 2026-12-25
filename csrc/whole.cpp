@@ -405,6 +405,11 @@ PyObject* whole(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* nam
 PyObject* call(PyObject* self, PyObject* const* args, std::size_t flags, PyObject* names) {
   Whole* w = find(self);
   const Py_ssize_t count = PyVectorcall_NARGS(flags);
+  PyObject* turned[3] = {};  // the first is a place that the callee may write to
+  if (count == 2 && !names && waiting() && turns(self, args)) {
+    turned[1] = args[1], turned[2] = args[0];
+    args = turned + 1;
+  }
   if (count > 0 && count <= kMaxArgs) {
     npy_intp most = 0;
     for (int i = 0; i < std::min<Py_ssize_t>(count, w->ufunc->nin); ++i)

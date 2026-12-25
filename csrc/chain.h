@@ -35,6 +35,10 @@ npy_intp least_chain();  // fewest elements
 bool settle_all();  // false with an error set
 bool settle(PyObject* array);
 
+// Whether numpy, had it computed what is held back, would write this call's
+// result over the right operand, which then comes first.
+bool turns(PyObject* ufunc, PyObject* const* args);
+
 // A number as an array without axes, of the type that the loop reads.
 PyObject* as_array(PyObject* number, int given, int wanted);
 bool apart(PyArrayObject* in, PyArrayObject* out);

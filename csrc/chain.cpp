@@ -39,6 +39,7 @@ constexpr npy_intp kBytes = 8192;  // of one operand in a block
 constexpr int kFlags = FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW | FE_INVALID;
 
 npy_intp g_least = 1 << 14;      // fewest elements of a chain
+bool g_turns = false;            // numpy turns the operands of some sums and products
 npy_intp g_held = 0, g_ran = 0;  // results held back, and operations that ran within chains: for tests
 
 // Lines of a leaf one after the other, in the type that the loop reads.
@@ -512,6 +513,33 @@ int import_ufuncs() {
 bool waiting() { return t_waiting; }
 npy_intp least_chain() { return g_least; }
 
+// In a * (b + c) nobody else has the sum, so numpy writes the product over it,
+// as (b + c) * a (try_binary_elide). The order shows in the last bits of a
+// product of complex numbers, and in which of two NaNs is kept.
+bool turns(PyObject* ufunc, PyObject* const* args) {
+  constexpr npy_intp kLeast = 256 * 1024;  // bytes
+  const char* name = reinterpret_cast<PyUFuncObject*>(ufunc)->name;
+  if (!g_turns || (std::strcmp(name, "multiply") != 0 && std::strcmp(name, "add") != 0) || !is_operator()) return false;
+  const auto takes = [&](PyObject* one, PyObject* other) {
+    auto* a = reinterpret_cast<PyArrayObject*>(one);
+    const auto& all = held();
+    if (std::none_of(all.begin(), all.end(), [&](const auto& t) { return t->result == a; })) return false;
+    if (Py_REFCNT(one) != 2 || PyArray_NBYTES(a) < kLeast) return false;
+    if (!PyArray_CheckExact(other) && !PyArray_CheckAnyScalar(other)) return false;
+    auto* b = reinterpret_cast<PyArrayObject*>(PyArray_EnsureArray(Py_NewRef(other)));
+    if (!b) {
+      PyErr_Clear();
+      return false;
+    }
+    const int n = PyArray_NDIM(b);
+    const bool fit = (n == 0 || (n == PyArray_NDIM(a) && PyArray_CompareLists(PyArray_DIMS(a), PyArray_DIMS(b), n))) &&
+                     PyArray_CanCastArrayTo(b, PyArray_DESCR(a), NPY_SAFE_CASTING);
+    Py_DECREF(b);
+    return fit;
+  };
+  return !takes(args[0], args[1]) && takes(args[1], args[0]);
+}
+
 bool settle_all() {
   drop_lost();
   auto& all = held();
@@ -701,6 +729,7 @@ void add_chain(py::module_& m) {
   m.def("chained", [] { return py::make_tuple(g_held, g_ran); });
   m.def("set_least_chain", [](npy_intp n) { std::swap(n, g_least); return n; });
   m.def("ahead", [] { return why(); });
+  m.def("set_turns", [](bool on) { std::swap(on, g_turns); return on; });
 }
 
 }  // namespace turbo

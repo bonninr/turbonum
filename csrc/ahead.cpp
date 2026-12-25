@@ -507,6 +507,14 @@ bool find_place(Place& p) {
 
 }  // namespace
 
+bool is_operator() {
+  const auto* f = reinterpret_cast<Frame*>(PyThreadState_GetUnchecked()->current_frame);
+  if (!g_known || !f || f->owner > 1 || !f->code || !PyCode_Check(f->code)) return false;
+  const auto at = f->at - reinterpret_cast<const std::uint16_t*>(reinterpret_cast<PyCodeObject*>(f->code)->co_code_adaptive);
+  const Code* c = at >= 0 && at < Py_SIZE(f->code) ? read(f->code) : nullptr;
+  return c && unit_at(*c, static_cast<int>(at)).op == binary_op;
+}
+
 bool is_method_passed_on(PyObject* method, PyObject* self, PyObject* const* args, Py_ssize_t count) {
   Place p;
   if (!find_place(p)) return false;
@@ -530,7 +538,7 @@ bool is_passed_on(PyObject* ufunc, PyObject* const* args, int nin, PyObject* out
     case binary_op:
       if (nin == 1) {  // a power that numpy has a name for
         if (args[0] != stack[d - 2] || !(PyLong_CheckExact(stack[d - 1]) || PyFloat_CheckExact(stack[d - 1]))) return no(8);
-      } else if (nin != 2 || !((args[0] == stack[d - 2] && args[1] == stack[d - 1]) || (out && args[1] == stack[d - 2] && args[0] == stack[d - 1]))) {
+      } else if (nin != 2 || !((args[0] == stack[d - 2] && args[1] == stack[d - 1]) || (args[1] == stack[d - 2] && args[0] == stack[d - 1]))) {
         return no(9);
       }
       break;
@@ -588,6 +596,7 @@ void set_instructions(PyObject* numbers, PyObject* caches) {
 
 #else
 
+bool is_operator() { return false; }
 bool is_passed_on(PyObject*, PyObject* const*, int, PyObject*) { return no(1); }
 bool is_method_passed_on(PyObject*, PyObject*, PyObject* const*, Py_ssize_t) { return no(1); }
 void set_instructions(PyObject*, PyObject*) {}

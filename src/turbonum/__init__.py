@@ -111,12 +111,22 @@ _ALSO = {
 }
 
 
+@functools.cache
+def _turns() -> bool:
+    """Whether this numpy writes a * (b + c) over the sum, as (b + c) * a. The
+    NaN in the result is that of the first operand."""
+    a, b = (np.full(40_000, bits, np.uint64).view(np.float64) for bits in (0x7FF8000000000001, 0x7FF8000000000002))
+    found = (a * (b + 0.0)).tobytes()
+    return found == umath.multiply(b, a).tobytes() != umath.multiply(a, b).tobytes()
+
+
 def install(keep: int = memory.KEEP) -> None:
     """Speeds up numpy in this process: the ufuncs in UFUNCS (operators such as
     a + b included) and the functions in FUNCTIONS. Up to `keep` bytes of freed
     large arrays stay with the process, so that new ones need no fresh pages."""
     if _undo:
         return
+    _core.set_turns(_turns())
     _undo.append(memory.keep(keep))
     chains = True
     for name, grain in UFUNCS.items():

@@ -14,6 +14,9 @@ bool is_passed_on(PyObject* ufunc, PyObject* const* args, int nin, PyObject* out
 // The same for a method of an array.
 bool is_method_passed_on(PyObject* method, PyObject* self, PyObject* const* args, Py_ssize_t count);
 
+// Whether the interpreter runs an operator between two values now.
+bool is_operator();
+
 // Why the last answer was no: for tests.
 int why();
 

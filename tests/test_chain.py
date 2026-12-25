@@ -127,3 +127,42 @@ def test_docs_of_methods():
         assert [getattr(np.ndarray, name).__doc__ for name in ("sum", "mean", "astype")] == want
     finally:
         turbonum.uninstall()
+
+
+@pytest.mark.skipif(sys.version_info[:2] != (3, 13), reason="nothing is held back in this version of Python")
+@pytest.mark.parametrize("kind", "fdFD")
+@pytest.mark.parametrize("n", (16_384, 40_000, 70_000))
+def test_results_written_over(n, kind):
+    """numpy writes a * (b + c) over the sum, as (b + c) * a: the last bits of
+    complex products and the NaN that is kept show it."""
+    r = np.random.default_rng(n)
+
+    def some():
+        x = r.normal(size=n) + (1j * r.normal(size=n) if kind in "FD" else 0)
+        x[:: int(r.integers(5, 9))] = np.array([0x7FF8000000000000 | int(r.integers(1, 99)) << 32], np.uint64).view(float)[0]
+        return x.astype(kind)
+
+    a, b, c = some(), some(), some()
+    f, d, wide, one = a.real.astype("f"), a.real.astype("d"), some()[None], some()[:1]
+    codes = """a * (b + c)|a + (b * c)|(a + b) * (b + c)|(a - b) + (b * c)|a * (b * (c * (a - b)))|2.0 * (a * b)|2 * (a + b)|1j * (a * b)|f * (b * c)|d * (b * c)|(f + 1) * (b * c)|(b * c) * d
+        |one * (b * c)|wide * (b * c)|np.float32(2) * (b * c)|np.float64(2) * (b * c)|np.multiply(a, b * c)|np.add(a, b + c)|a - (b * c)|a * (b + c) + a * (c - b)|a * -(b * c)|a * np.negative(b * c)|a[::-1] * (b * c)|a * (b * c).astype(a.dtype)
+        |(d + f) + (b * c)|a.real * (b * c).real|np.exp(a) * (b * c)|a * b * (b + c) * (c * a)""".replace("\n", "").split("|")
+    places = [compile(code.strip(), "<code>", "eval") for code in codes]
+    space = {"np": np, "a": a, "b": b, "c": c, "f": f, "d": d, "wide": wide, "one": one}
+    before = [x.tobytes() for x in (a, b, c, f, d, wide, one)]
+    with np.errstate(all="ignore"):
+        want = [eval(code, space) for code in places]
+        turbonum.install()
+        try:
+            got = [eval(code, space) for code in places]
+            space["x"] = a.copy()
+            exec("x *= b + c", space)
+            now = space.pop("x")
+        finally:
+            turbonum.uninstall()
+        space["x"] = a.copy()
+        exec("x *= b + c", space)
+    assert now.tobytes() == space["x"].tobytes()
+    for code, x, y in zip(codes, want, got):
+        assert same(x, y), code
+    assert before == [x.tobytes() for x in (a, b, c, f, d, wide, one)]

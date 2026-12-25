@@ -9,6 +9,14 @@ turbonum.install()
 
 Status: draft. Tested on Linux x64 with Python 3.13 and numpy 2.5.
 
+## What may differ from numpy
+
+In a chain of operations, on Python 3.13:
+
+- Where two NaNs meet, which one is kept. Only the bits of the NaN show it, and only where the arrays lie in memory in different orders.
+- A warning may come after that of a calculation with plain numbers in the same statement. Where an error ends the statement, warnings of its last operations are left out.
+- `(a < b) // c` of large booleans gives its result, where numpy reports a type error on some systems.
+
 ## What is faster
 
 - **Element-wise functions**: `exp`, `log`, `sin`, `tanh`, `power`, `arctan2`, `floor_divide`, `sqrt` and others (`turbonum.UFUNCS`), operators such as `a + b` included.
@@ -113,7 +121,7 @@ Rules that keep results identical:
 - Percentiles and medians use numpy's formula; a kernel looks up the values that the formula asks for.
 - Where numpy's order of equal items depends on its algorithm, numpy does the work: ties in the default `argsort`, zeros of both signs, NaNs with different bits.
 - Sums add up in numpy's order: the axes that stay are shared out among the threads, and a long line of floating-point numbers is cut where numpy's own sum halves it.
-- An operation in a chain runs the same loop on the same values as alone, and what it raises is reported under its name, in the order of the program.
+- An operation in a chain runs the same loop on the same values as alone, and what it raises is reported under its name. Where numpy writes `a * (b + c)` over the sum, with the operands turned, the chain turns them as well: the last bits of complex products depend on it.
 - Products of whole numbers are exact in any order. Those of floating-point matrices stay with numpy's own library.
 - Threads draw random numbers from places of their own in the one sequence, which the generator can reach by a jump.
 - Overlapping memory runs in one piece.
