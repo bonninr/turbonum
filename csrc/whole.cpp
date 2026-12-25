@@ -1,0 +1,474 @@
+// Operations on whole arrays on all cores.
+//
+// numpy walks through arrays of several axes, slices with gaps, and pairs of
+// arrays that are stretched over each other in many short loops, each too short
+// for threads. Here the whole operation is cut into ranges. numpy's own
+// iterator, one copy for each thread, walks through a range: it says how the
+// result lies in memory, stretches the operands and converts their types. So
+// the loops see what they see in numpy, and the values are the same.
+//
+// Every call of a ufunc, operators such as a + b included, goes through the
+// pointer `vectorcall` of the ufunc. Calls of small arrays and all that is out
+// of the ordinary go on to numpy from there.
+#include <pybind11/pybind11.h>
+
+#define NO_IMPORT_ARRAY
+#define PY_ARRAY_UNIQUE_SYMBOL turbonum_array
+#include <numpy/arrayobject.h>
+#include <numpy/npy_math.h>
+#include <numpy/ufuncobject.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cfenv>
+#include <cfloat>
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#include "loop.h"
+#include "pool.h"
+
+namespace py = pybind11;
+
+namespace turbo {
+namespace {
+
+constexpr int kWeakInt = 100, kWeakFloat = 101, kWeakComplex = 102;  // Python's own numbers, next to numpy's types
+
+struct Ref {  // owns a reference
+  PyObject* o = nullptr;
+  Ref() = default;
+  explicit Ref(PyObject* p) : o(p) {}
+  Ref(const Ref&) = delete;
+  Ref& operator=(const Ref&) = delete;
+  ~Ref() { Py_XDECREF(o); }
+  void set(PyObject* p) { Py_XSETREF(o, p); }
+  PyArrayObject* array() const { return reinterpret_cast<PyArrayObject*>(o); }
+};
+
+struct Resolved {
+  std::array<int, kMaxArgs> given{};  // types of the inputs
+  std::array<int, kMaxArgs> types{};  // of all arguments of the loop
+  const Loop* loop = nullptr;         // nullptr: numpy's to do
+  void* data = nullptr;
+};
+
+struct Whole {
+  PyUFuncObject* ufunc = nullptr;
+  vectorcallfunc original = nullptr;
+  npy_intp least = 0;
+  std::vector<Resolved> known;
+};
+
+// Few ufuncs and very many calls: a table by address.
+constexpr std::size_t kTable = 1024;
+Whole* g_table[kTable];
+std::vector<std::unique_ptr<Whole>> g_all;
+
+std::size_t place(const void* p) { return (reinterpret_cast<std::uintptr_t>(p) >> 4) * 0x9E3779B97F4A7C15u >> 54; }
+
+Whole* find(const PyObject* ufunc) {
+  std::size_t at = place(ufunc);
+  while (g_table[at] && reinterpret_cast<PyObject*>(g_table[at]->ufunc) != ufunc) at = (at + 1) % kTable;
+  return g_table[at];
+}
+
+bool is_plain(int type) {
+  return type == NPY_BOOL || PyTypeNum_ISINTEGER(type) || type == NPY_FLOAT || type == NPY_DOUBLE || type == NPY_CFLOAT ||
+         type == NPY_CDOUBLE;
+}
+
+// The type of an input as numpy sees it, or -1.
+int type_of(PyObject* o) {
+  int type = -1;
+  if (PyArray_CheckExact(o)) {
+    auto* a = reinterpret_cast<PyArrayObject*>(o);
+    if (PyArray_ISALIGNED(a) && PyArray_ISNOTSWAPPED(a)) type = PyArray_TYPE(a);
+  } else if (PyLong_CheckExact(o)) {
+    return kWeakInt;
+  } else if (PyFloat_CheckExact(o)) {
+    return kWeakFloat;
+  } else if (PyComplex_CheckExact(o)) {
+    return kWeakComplex;
+  } else if (PyBool_Check(o)) {
+    return NPY_BOOL;
+  } else if (PyArray_IsScalar(o, Number) || PyArray_IsScalar(o, Bool)) {
+    PyArray_Descr* d = PyArray_DescrFromScalar(o);
+    if (!d) PyErr_Clear();
+    else type = d->type_num;
+    Py_XDECREF(d);
+  }
+  return type >= 0 && is_plain(type) ? type : -1;
+}
+
+// Asks numpy which loop it would take.
+Resolved ask(const Whole& w, const std::array<int, kMaxArgs>& given) {
+  Resolved r;
+  r.given = given;
+  const PyUFuncObject* u = w.ufunc;
+  Ref types(PyTuple_New(u->nargs));
+  if (!types.o) return r;
+  for (int i = 0; i < u->nargs; ++i) {
+    PyObject* type;
+    if (i >= u->nin) type = Py_NewRef(Py_None);
+    else if (given[static_cast<std::size_t>(i)] == kWeakInt) type = Py_NewRef(reinterpret_cast<PyObject*>(&PyLong_Type));
+    else if (given[static_cast<std::size_t>(i)] == kWeakFloat) type = Py_NewRef(reinterpret_cast<PyObject*>(&PyFloat_Type));
+    else if (given[static_cast<std::size_t>(i)] == kWeakComplex) type = Py_NewRef(reinterpret_cast<PyObject*>(&PyComplex_Type));
+    else type = reinterpret_cast<PyObject*>(PyArray_DescrFromType(given[static_cast<std::size_t>(i)]));
+    if (!type) return r;
+    PyTuple_SET_ITEM(types.o, i, type);
+  }
+  Ref found(PyObject_CallMethod(reinterpret_cast<PyObject*>(w.ufunc), "resolve_dtypes", "(O)", types.o));
+  if (!found.o || !PyTuple_CheckExact(found.o) || PyTuple_GET_SIZE(found.o) != u->nargs) return r;
+  for (int i = 0; i < u->nargs; ++i) {
+    PyObject* d = PyTuple_GET_ITEM(found.o, i);
+    if (!PyArray_DescrCheck(d)) return r;
+    const int type = reinterpret_cast<PyArray_Descr*>(d)->type_num;
+    if (!is_plain(type)) return r;
+    r.types[static_cast<std::size_t>(i)] = type;
+  }
+  for (int k = 0; k < u->ntypes; ++k) {
+    if (!std::equal(u->types + k * u->nargs, u->types + (k + 1) * u->nargs, r.types.begin(), [](char a, int b) { return a == b; })) continue;
+    r.loop = loop_of(u, k);
+    r.data = u->data ? const_cast<void*>(u->data[k]) : nullptr;
+    break;  // numpy takes the first
+  }
+  return r;
+}
+
+const Resolved& resolve(Whole& w, const std::array<int, kMaxArgs>& given) {
+  for (const Resolved& r : w.known)
+    if (r.given == given) return r;
+  PyObject *type, *value, *trace;
+  PyErr_Fetch(&type, &value, &trace);
+  Resolved r = ask(w, given);
+  PyErr_Clear();
+  PyErr_Restore(type, value, trace);
+  w.known.push_back(r);
+  return w.known.back();
+}
+
+// A number as an array without axes, of the type that the loop reads.
+PyObject* as_array(PyObject* o, int given, int wanted) {
+  if (given < kWeakInt && !PyBool_Check(o)) return PyArray_FromScalar(o, nullptr);
+  if (given == kWeakFloat && (wanted == NPY_FLOAT || wanted == NPY_CFLOAT)) {
+    const double v = PyFloat_AS_DOUBLE(o);
+    if (std::isfinite(v) && std::fabs(v) > FLT_MAX) return nullptr;  // numpy has something to say
+  }
+  PyArray_Descr* d = PyArray_DescrFromType(wanted);
+  if (!d) return nullptr;
+  Ref a(PyArray_NewFromDescr(&PyArray_Type, d, 0, nullptr, nullptr, nullptr, 0, nullptr));
+  if (!a.o || PyArray_Pack(PyArray_DESCR(a.array()), PyArray_DATA(a.array()), o) < 0) return nullptr;
+  return Py_NewRef(a.o);
+}
+
+// From the first byte of an array to the one after its last.
+std::pair<const char*, const char*> extent(PyArrayObject* a) {
+  const char *lo = PyArray_BYTES(a), *hi = lo + PyArray_ITEMSIZE(a);
+  for (int i = 0; i < PyArray_NDIM(a); ++i) {
+    const npy_intp reach = (PyArray_DIM(a, i) - 1) * PyArray_STRIDE(a, i);
+    (reach < 0 ? lo : hi) += reach;
+  }
+  return {lo, hi};
+}
+
+// Whether an element of `out` is written after, or as, the same element of `in` is read.
+bool apart(PyArrayObject* in, PyArrayObject* out) {
+  const auto a = extent(in), b = extent(out);
+  if (a.second <= b.first || b.second <= a.first) return true;
+  const int n = PyArray_NDIM(out);
+  return PyArray_DATA(in) == PyArray_DATA(out) && PyArray_NDIM(in) == n && PyArray_ITEMSIZE(in) == PyArray_ITEMSIZE(out) &&
+         PyArray_CompareLists(PyArray_DIMS(in), PyArray_DIMS(out), n) &&
+         PyArray_CompareLists(PyArray_STRIDES(in), PyArray_STRIDES(out), n);
+}
+
+// Whether no two elements of an array share memory: its axes, from the closest
+// steps to the widest, each step over all that the ones before reach.
+bool no_overlap(PyArrayObject* a) {
+  std::array<std::pair<npy_intp, npy_intp>, NPY_MAXDIMS> axes;
+  std::size_t n = 0;
+  for (int i = 0; i < PyArray_NDIM(a); ++i)
+    if (PyArray_DIM(a, i) > 1) axes[n++] = {std::abs(PyArray_STRIDE(a, i)), PyArray_DIM(a, i)};
+  std::sort(axes.begin(), axes.begin() + static_cast<std::ptrdiff_t>(n));
+  npy_intp reach = PyArray_ITEMSIZE(a);
+  for (std::size_t i = 0; i < n; ++i) {
+    if (axes[i].first < reach) return false;
+    reach += (axes[i].second - 1) * axes[i].first;
+  }
+  return true;
+}
+
+struct Iterators {  // one for each thread
+  std::vector<NpyIter*> all;
+  ~Iterators() {
+    for (NpyIter* i : all) NpyIter_Deallocate(i);
+  }
+};
+
+int numpys_flags(int raised) {
+  int f = 0;
+#ifdef FE_DIVBYZERO
+  if (raised & FE_DIVBYZERO) f |= NPY_FPE_DIVIDEBYZERO;
+#endif
+#ifdef FE_OVERFLOW
+  if (raised & FE_OVERFLOW) f |= NPY_FPE_OVERFLOW;
+#endif
+#ifdef FE_UNDERFLOW
+  if (raised & FE_UNDERFLOW) f |= NPY_FPE_UNDERFLOW;
+#endif
+#ifdef FE_INVALID
+  if (raised & FE_INVALID) f |= NPY_FPE_INVALID;
+#endif
+  return f;
+}
+
+// Calls taken over, and the reason why the last one was not: for tests.
+npy_intp g_taken = 0, g_reason = 0;
+
+PyObject* no(int reason) {
+  g_reason = reason;
+  return nullptr;
+}
+
+// The result of the call, or nullptr: without an error for what is numpy's to do.
+PyObject* whole(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* names) {
+  const PyUFuncObject* u = w.ufunc;
+  const int nin = u->nin;
+  PyObject* out = nullptr;
+  if (names) {
+    if (count != nin || PyTuple_GET_SIZE(names) != 1 || PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(names, 0), "out") != 0) return no(1);
+    out = args[count];
+    if (PyTuple_CheckExact(out) && PyTuple_GET_SIZE(out) == 1) out = PyTuple_GET_ITEM(out, 0);
+  } else if (count == nin + 1) {
+    out = args[nin];
+  } else if (count != nin) {
+    return no(2);
+  }
+  if (out == Py_None || out == Py_Ellipsis) out = nullptr;
+
+  int ndim = 0;
+  bool alike = true;  // one line, or arrays of one shape and order without gaps: one long loop
+  bool rows = true, columns = true;
+  PyArrayObject* first = nullptr;
+  for (int i = 0; i < nin; ++i) {
+    if (!PyArray_CheckExact(args[i])) continue;
+    auto* a = reinterpret_cast<PyArrayObject*>(args[i]);
+    ndim = std::max(ndim, PyArray_NDIM(a));
+    if (PyArray_NDIM(a) == 0) continue;
+    if (!first) first = a;
+    if (PyArray_NDIM(a) > 1) {
+      rows = rows && PyArray_IS_C_CONTIGUOUS(a);
+      columns = columns && PyArray_IS_F_CONTIGUOUS(a);
+    }
+    alike = alike && PyArray_NDIM(a) == PyArray_NDIM(first) && PyArray_CompareLists(PyArray_DIMS(a), PyArray_DIMS(first), PyArray_NDIM(a));
+  }
+  if (!first) return no(3);
+  std::array<npy_intp, NPY_MAXDIMS> shape;
+  npy_intp total = 1;
+  for (int k = 1; k <= ndim; ++k) {
+    npy_intp size = 1;
+    for (int i = 0; i < nin; ++i) {
+      if (!PyArray_CheckExact(args[i])) continue;
+      auto* a = reinterpret_cast<PyArrayObject*>(args[i]);
+      const npy_intp own = k <= PyArray_NDIM(a) ? PyArray_DIM(a, PyArray_NDIM(a) - k) : 1;
+      if (own == 1 || own == size) continue;
+      if (size != 1) return no(4);  // do not fit
+      size = own;
+    }
+    shape[static_cast<std::size_t>(ndim - k)] = size;
+    total *= size;
+  }
+  if (total < w.least || threads() < 2 || is_inline()) return no(5);
+
+  std::array<int, kMaxArgs> given{};
+  for (int i = 0; i < nin; ++i)
+    if ((given[static_cast<std::size_t>(i)] = type_of(args[i])) < 0) return no(6);
+  const Resolved r = resolve(w, given);
+  if (!r.loop) return no(7);
+  bool converts = false;
+  for (int i = 0; i < nin; ++i) converts = converts || (PyArray_CheckExact(args[i]) && PyArray_NDIM(reinterpret_cast<PyArrayObject*>(args[i])) && !PyArray_EquivTypenums(given[static_cast<std::size_t>(i)], r.types[static_cast<std::size_t>(i)]));
+
+  if (out) {
+    if (!PyArray_CheckExact(out)) return no(8);
+    auto* o = reinterpret_cast<PyArrayObject*>(out);
+    if (!PyArray_ISBEHAVED(o) || PyArray_TYPE(o) != r.types[static_cast<std::size_t>(nin)] || PyArray_NDIM(o) != ndim ||
+        !PyArray_CompareLists(PyArray_DIMS(o), shape.data(), ndim) || !no_overlap(o))
+      return no(9);
+    if (ndim > 1) {
+      rows = rows && PyArray_IS_C_CONTIGUOUS(o);
+      columns = columns && PyArray_IS_F_CONTIGUOUS(o);
+    }
+  }
+  if (alike && (rows || columns) && !converts) return no(10);  // the loop itself goes on threads
+
+  Ref ops[kMaxArgs];
+  PyArrayObject* op[kMaxArgs];
+  Ref descrs[kMaxArgs];
+  PyArray_Descr* dtypes[kMaxArgs];
+  npy_uint32 op_flags[kMaxArgs];
+  for (int i = 0; i < nin; ++i) {
+    PyObject* o = PyArray_CheckExact(args[i]) ? Py_NewRef(args[i]) : as_array(args[i], given[static_cast<std::size_t>(i)], r.types[static_cast<std::size_t>(i)]);
+    if (!o) {
+      PyErr_Clear();
+      return no(11);
+    }
+    ops[i].set(o);
+    op[i] = ops[i].array();
+    op_flags[i] = NPY_ITER_READONLY | NPY_ITER_ALIGNED | NPY_ITER_OVERLAP_ASSUME_ELEMENTWISE;
+    if (out && !apart(op[i], reinterpret_cast<PyArrayObject*>(out))) return no(12);
+  }
+  op[nin] = reinterpret_cast<PyArrayObject*>(out);
+  op_flags[nin] = NPY_ITER_WRITEONLY | NPY_ITER_ALIGNED | NPY_ITER_ALLOCATE | NPY_ITER_NO_BROADCAST | NPY_ITER_NO_SUBTYPE |
+                  NPY_ITER_OVERLAP_ASSUME_ELEMENTWISE;
+  for (int i = 0; i <= nin; ++i) {
+    dtypes[i] = PyArray_DescrFromType(r.types[static_cast<std::size_t>(i)]);
+    if (!dtypes[i]) return no(13);
+    descrs[i].set(reinterpret_cast<PyObject*>(dtypes[i]));
+  }
+
+  Iterators its;
+  its.all.push_back(NpyIter_AdvancedNew(nin + 1, op,
+                                        NPY_ITER_EXTERNAL_LOOP | NPY_ITER_BUFFERED | NPY_ITER_GROWINNER | NPY_ITER_DELAY_BUFALLOC | NPY_ITER_RANGED,
+                                        NPY_KEEPORDER, NPY_UNSAFE_CASTING, op_flags, dtypes, -1, nullptr, nullptr, 0));
+  if (!its.all[0]) {
+    its.all.clear();
+    PyErr_Clear();
+    return no(14);
+  }
+  NpyIter* iter = its.all[0];
+  NpyIter_IterNextFunc* next = NpyIter_GetIterNext(iter, nullptr);
+  if (!next || NpyIter_IterationNeedsAPI(iter)) {
+    PyErr_Clear();
+    return no(15);
+  }
+  const npy_intp grain = r.loop->grain.load(std::memory_order_relaxed);
+  // Pieces of whole lines where there are many, for whichever thread is free.
+  PyArrayObject* made = NpyIter_GetOperandArray(iter)[nin];
+  const npy_intp line = PyArray_IS_F_CONTIGUOUS(made) && !PyArray_IS_C_CONTIGUOUS(made) ? shape[0] : shape[static_cast<std::size_t>(ndim - 1)];
+  const npy_intp pieces = std::clamp<npy_intp>(total / grain, 2, 3 * threads());
+  const npy_intp step = total / line >= 2 * pieces ? line : std::min<npy_intp>(64, total / pieces);
+  const npy_intp steps_all = total / step;
+  while (static_cast<npy_intp>(its.all.size()) < std::min<npy_intp>(pieces, threads())) {
+    NpyIter* more = NpyIter_Copy(iter);
+    if (!more) {
+      PyErr_Clear();
+      break;
+    }
+    its.all.push_back(more);
+  }
+
+  std::vector<NpyIter*> free = its.all;
+  std::mutex lock;
+  std::atomic<int> raised{0};
+  std::atomic<bool> failed{false};
+  const Loop& f = *r.loop;
+  Py_BEGIN_ALLOW_THREADS
+  run(static_cast<int>(std::min<npy_intp>(pieces, static_cast<npy_intp>(its.all.size()) == 1 ? 1 : pieces)), [&](int t) {
+    const npy_intp count_all = static_cast<npy_intp>(its.all.size()) == 1 ? 1 : pieces;
+    const npy_intp lo = steps_all * t / count_all * step, hi = t + 1 == count_all ? total : steps_all * (t + 1) / count_all * step;
+    if (lo >= hi) return;
+    NpyIter* it;
+    {
+      const std::lock_guard<std::mutex> hold(lock);
+      it = free.back();
+      free.pop_back();
+    }
+    std::fexcept_t before;
+    std::fegetexceptflag(&before, FE_ALL_EXCEPT);
+    std::feclearexcept(FE_ALL_EXCEPT);
+    char* message = nullptr;
+    if (NpyIter_ResetToIterIndexRange(it, lo, hi, &message) != NPY_SUCCEED) {
+      failed = true;
+    } else {
+      char** at = NpyIter_GetDataPtrArray(it);
+      const npy_intp* strides = NpyIter_GetInnerStrideArray(it);
+      const npy_intp* size = NpyIter_GetInnerLoopSizePtr(it);
+      bool past = false;
+      do {
+        if (goes_past(f, at, *size, strides, total)) {
+          run_past(f, at, *size, strides, r.data);
+          past = true;
+        } else {
+          run_piece(f, at, *size, strides, r.data);
+        }
+      } while (next(it));
+      (void)past;
+    }
+    raised |= std::fetestexcept(FE_ALL_EXCEPT);
+    std::fesetexceptflag(&before, FE_ALL_EXCEPT);
+    const std::lock_guard<std::mutex> hold(lock);
+    free.push_back(it);
+  });
+  Py_END_ALLOW_THREADS
+  if (failed) {
+    PyErr_SetString(PyExc_RuntimeError, "turbonum: numpy's iterator failed");
+    return no(16);
+  }
+  const int flags = numpys_flags(raised);
+  if (flags && PyUFunc_GiveFloatingpointErrors(u->name, flags) < 0) return no(17);
+  ++g_taken;
+  return Py_NewRef(reinterpret_cast<PyObject*>(made));
+}
+
+PyObject* call(PyObject* self, PyObject* const* args, std::size_t flags, PyObject* names) {
+  Whole* w = find(self);
+  const Py_ssize_t count = PyVectorcall_NARGS(flags);
+  if (count > 0 && count <= kMaxArgs) {
+    npy_intp most = 0;
+    for (int i = 0; i < std::min<Py_ssize_t>(count, w->ufunc->nin); ++i)
+      if (PyArray_CheckExact(args[i])) most = std::max(most, PyArray_SIZE(reinterpret_cast<PyArrayObject*>(args[i])));
+    if (most >= 160) {
+      PyObject* found = whole(*w, args, count, names);
+      if (found || PyErr_Occurred()) return found;
+    }
+  }
+  return w->original(self, args, flags, names);
+}
+
+bool take_over(const py::object& o, npy_intp grain) {
+  if (!PyObject_TypeCheck(o.ptr(), &PyUFunc_Type)) throw py::type_error("expected a ufunc");
+  auto* u = reinterpret_cast<PyUFuncObject*>(o.ptr());
+  if (u->core_enabled || u->nout != 1 || u->nargs >= kMaxArgs || u->iter_flags || !u->vectorcall) return false;
+  if (u->op_flags && std::any_of(u->op_flags, u->op_flags + u->nargs, [](npy_uint32 f) { return f != 0; })) return false;
+  Whole* w = find(o.ptr());
+  if (!w) {
+    if (g_all.size() >= kTable / 2) return false;
+    g_all.push_back(std::make_unique<Whole>());
+    w = g_all.back().get();
+    Py_INCREF(u);  // its address names the entry
+    w->ufunc = u;
+    std::size_t at = place(u);
+    while (g_table[at]) at = (at + 1) % kTable;
+    g_table[at] = w;
+  }
+  if (u->vectorcall == &call) return true;
+  w->least = 2 * grain;
+  w->known.clear();
+  w->original = u->vectorcall;
+  u->vectorcall = &call;
+  return true;
+}
+
+void give_back(const py::object& o) {
+  auto* u = reinterpret_cast<PyUFuncObject*>(o.ptr());
+  if (u->vectorcall == &call) u->vectorcall = find(o.ptr())->original;
+}
+
+int import_ufuncs() {
+  import_umath1(-1);
+  return 0;
+}
+
+}  // namespace
+
+void add_whole(py::module_& m) {
+  if (import_ufuncs() != 0) throw py::error_already_set();
+  m.def("take_over", &take_over, py::arg("ufunc"), py::arg("grain"));
+  m.def("give_back", &give_back, py::arg("ufunc"));
+  m.def("whole_calls", [] { return py::make_tuple(g_taken, g_reason); });
+}
+
+}  // namespace turbo

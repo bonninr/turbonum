@@ -331,6 +331,8 @@ void set_threads(int n) { g_override = std::max(0, n); }
 
 void set_inline(bool on) { t_inline = on; }
 
+bool is_inline() { return t_inline; }
+
 void run(int tasks, const std::function<void(int)>& job) { Pool::instance().run(tasks, threads(), job, true); }
 
 bool try_run(int tasks, const std::function<void(int)>& job) {

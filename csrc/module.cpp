@@ -26,6 +26,7 @@
 
 #include "api.h"
 #include "kernels.h"
+#include "loop.h"
 #include "math.h"
 #include "memory.h"
 #include "pool.h"
@@ -34,19 +35,11 @@
 
 namespace {
 
-constexpr int kMaxArgs = 8, kMaxLoops = 1024;
-constexpr npy_intp kLeastMath = 8;  // numbers worth a kernel of math.h
+using turbo::kMaxArgs;
+using turbo::Loop;
 
-struct Loop {
-  PyUFuncGenericFunction original = nullptr;
-  const PyUFuncObject* ufunc = nullptr;  // with `index`, the loop this slot belongs to for good
-  int index = 0, nin = 0, nargs = 0;
-  std::atomic<npy_intp> grain{0};  // fewest elements worth a thread
-  std::atomic<npy_intp> least{0};  // of fewer than these numpy's loop does all, at once
-  std::array<npy_intp, kMaxArgs> sizes{};
-  turbo::MathLoop math = nullptr;  // gives the same values, but for the places it names
-  turbo::Math math_kind = turbo::Math::count;
-};
+constexpr int kMaxLoops = 1024;
+constexpr npy_intp kLeastMath = 8;  // numbers worth a kernel of math.h
 
 Loop g_loops[kMaxLoops];
 int g_count = 0;
@@ -72,9 +65,18 @@ bool independent(const Loop& f, char** args, npy_intp n, const npy_intp* steps) 
   return true;
 }
 
-// The loop on one core.
+}  // namespace
+
+namespace turbo {
+
+const Loop* loop_of(const PyUFuncObject* ufunc, int index) {
+  for (int slot = 0; slot < g_count; ++slot)
+    if (g_loops[slot].ufunc == ufunc && g_loops[slot].index == index) return &g_loops[slot];
+  return nullptr;
+}
+
 void run_piece(const Loop& f, char** args, npy_intp n, const npy_intp* steps, void* data) {
-  constexpr npy_intp kItem = sizeof(double), kBlock = turbo::kMathBlock;
+  constexpr npy_intp kItem = sizeof(double), kBlock = kMathBlock;
   const int o = f.nin;
   bool fast = f.math && n >= kLeastMath && steps[o] == kItem;
   for (int k = 0; k < o && fast; ++k) {
@@ -83,7 +85,7 @@ void run_piece(const Loop& f, char** args, npy_intp n, const npy_intp* steps, vo
                              : steps[k] == 0 && o == 2 && (args[k] >= args[o] + n * kItem || args[o] >= args[k] + size);
   }
   // numpy squares by a product instead, faster than any power.
-  if (fast && f.math_kind == turbo::Math::power && steps[1] == 0) fast = *reinterpret_cast<const double*>(args[1]) != 2.0;
+  if (fast && f.math_kind == Math::power && steps[1] == 0) fast = *reinterpret_cast<const double*>(args[1]) != 2.0;
   if (!fast) {
     f.original(args, &n, steps, data);
     return;
@@ -119,38 +121,43 @@ void run_piece(const Loop& f, char** args, npy_intp n, const npy_intp* steps, vo
   }
 }
 
-// The same for a result that goes past the cache: one output, next to each
-// other, starting where an item of its size may.
+// One output, next to each other, starting where an item of its size may.
 void run_past(const Loop& f, char** args, npy_intp n, const npy_intp* steps, void* data) {
   constexpr std::size_t kBytes = 8192;
-  alignas(turbo::kCacheLine) char block[kBytes];
+  alignas(kCacheLine) char block[kBytes];
   const int o = f.nin;
   const npy_intp size = steps[o];
   char* part[kMaxArgs];
   for (npy_intp i = 0; i < n;) {
-    const npy_intp head = static_cast<npy_intp>(turbo::to_line(args[o] + i * size)) / size;
+    const npy_intp head = static_cast<npy_intp>(to_line(args[o] + i * size)) / size;
     const npy_intp length = std::min(n - i, head ? head : static_cast<npy_intp>(kBytes) / size);
     for (int k = 0; k < o; ++k) part[k] = args[k] + i * steps[k];
     part[o] = head ? args[o] + i * size : block;
     run_piece(f, part, length, steps, data);
-    if (!head) turbo::stream(args[o] + i * size, block, static_cast<std::size_t>(length * size));
+    if (!head) stream(args[o] + i * size, block, static_cast<std::size_t>(length * size));
     i += length;
   }
-  turbo::stream_end();
+  stream_end();
 }
 
-bool goes_past(const Loop& f, char** args, npy_intp n, const npy_intp* steps) {
+bool goes_past(const Loop& f, char** args, npy_intp n, const npy_intp* steps, npy_intp whole) {
   const int o = f.nin;
   const npy_intp size = f.sizes[static_cast<std::size_t>(o)];
-  if (f.nargs != o + 1 || steps[o] != size || size > 16 || reinterpret_cast<std::uintptr_t>(args[o]) % static_cast<std::size_t>(size))
+  if (f.nargs != o + 1 || steps[o] != size || size > 16 || n * size < 4096 || reinterpret_cast<std::uintptr_t>(args[o]) % static_cast<std::size_t>(size))
     return false;
   npy_intp each = 0;
   for (int i = 0; i < f.nargs; ++i) {
     if (i < o && args[i] == args[o]) return false;  // in place: the line is in the cache already
     each += std::abs(steps[i]);
   }
-  return turbo::worth_streaming(static_cast<std::size_t>(n * each));
+  return worth_streaming(static_cast<std::size_t>(whole * each));
 }
+
+}  // namespace turbo
+
+namespace {
+
+using turbo::goes_past, turbo::run_past, turbo::run_piece;
 
 void run_loop(const Loop& f, char** args, const npy_intp* dims, const npy_intp* steps, void* data) {
   const npy_intp n = dims[0], grain = f.grain.load(std::memory_order_relaxed);
@@ -163,7 +170,7 @@ void run_loop(const Loop& f, char** args, const npy_intp* dims, const npy_intp* 
     run_piece(f, args, n, steps, data);
     return;
   }
-  const bool past = goes_past(f, args, n, steps);
+  const bool past = goes_past(f, args, n, steps, n);
   std::atomic<int> raised{0};
   turbo::run(static_cast<int>(tasks), [&](int t) {
     const npy_intp lo = n * t / tasks & ~npy_intp{63};
@@ -296,6 +303,9 @@ std::vector<int> parallelize(const py::object& ufunc, npy_intp grain) {
       types[i] = u->types[k * u->nargs + i];
       ok = ok && plain(types[i]);
     }
+    // Whole numbers to a negative power are an error, which a loop can only
+    // raise in the thread that waits for it.
+    ok = ok && !(std::strcmp(u->name, "power") == 0 && (types[0] == NPY_BOOL || PyTypeNum_ISINTEGER(types[0])));
     // One of ours already, or a second loop of a signature: numpy finds the first.
     ok = ok && std::find(kEntries.begin(), kEntries.end(), u->functions[k]) == kEntries.end();
     for (int j = 0; j < k && ok; ++j)
@@ -390,5 +400,6 @@ PYBIND11_MODULE(_core, m) {
   m.def("set_threads", &turbo::set_threads, py::arg("n"));
   turbo::add_kernels(m);
   turbo::add_memory(m);
+  turbo::add_whole(m);
   m.attr("api") = py::capsule(&kApi, turbo::Api::kName);
 }

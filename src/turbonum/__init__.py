@@ -11,9 +11,10 @@ from __future__ import annotations
 import functools
 
 import numpy as np
+from numpy._core import umath
 
 from . import kernels, memory, split
-from ._core import Routed, parallelize, restore, set_threads, threads
+from ._core import Routed, give_back, parallelize, restore, set_threads, take_over, threads
 
 __version__ = "0.2.0"
 __all__ = ["install", "installed", "parallelize", "restore", "set_threads", "threads", "uninstall"]
@@ -28,7 +29,10 @@ UFUNCS = {
     ),
     **dict.fromkeys(
         """floor_divide remainder fmod sqrt divide rint floor ceil trunc add subtract multiply negative absolute square
-        maximum minimum fmax fmin""".split(),
+        maximum minimum fmax fmin clip sign copysign reciprocal fabs positive conjugate heaviside
+        greater greater_equal less less_equal equal not_equal logical_and logical_or logical_xor logical_not
+        bitwise_and bitwise_or bitwise_xor invert left_shift right_shift isnan isinf isfinite signbit
+        deg2rad rad2deg""".split(),
         _CHEAP,
     ),
 }
@@ -83,9 +87,11 @@ def install(keep: int = memory.KEEP) -> None:
         return
     _undo.append(memory.keep(keep))
     for name, grain in UFUNCS.items():
-        ufunc = getattr(np, name)
+        ufunc = getattr(umath, name)
         parallelize(ufunc, grain)
         _undo.append(functools.partial(restore, ufunc))
+        take_over(ufunc, grain)
+        _undo.append(functools.partial(give_back, ufunc))
     for name, fast in FUNCTIONS.items():
         _patch(np, name, fast)
 

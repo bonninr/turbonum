@@ -10,6 +10,7 @@ import warnings
 
 import numpy as np
 import pytest
+from numpy._core import umath
 
 import turbonum
 from turbonum import split
@@ -53,7 +54,7 @@ def outcome(f):
 @pytest.mark.parametrize("dtype", ["f8", "f4", "i8", "i4", "u1"])
 @pytest.mark.parametrize("name", sorted(turbonum.UFUNCS))
 def test_ufunc(name, dtype):
-    f = getattr(np, name)
+    f = getattr(umath, name)
     args = [_values(np.dtype(dtype)) for _ in range(f.nin)]
     check(lambda: f(*args))
 
@@ -176,8 +177,8 @@ def test_rows_are_split(name, monkeypatch):
 
 def test_loops_are_replaced():
     for name, grain in turbonum.UFUNCS.items():
-        assert turbonum.parallelize(getattr(np, name), grain), name
-        assert turbonum.restore(getattr(np, name)), name
+        assert turbonum.parallelize(getattr(umath, name), grain), name
+        assert turbonum.restore(getattr(umath, name)), name
 
 
 # Long 1-D arrays, which have kernels of their own.
