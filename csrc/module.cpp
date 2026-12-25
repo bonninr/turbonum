@@ -291,7 +291,10 @@ turbo::MathLoop find_math(const Loop& f, const char* name, const int* types, voi
 }
 
 // Replaces every loop over plain numbers; returns the slots taken.
-std::vector<int> parallelize(const py::object& ufunc, npy_intp grain) {
+//
+// `light`: the loop does little more than read and write, so what counts are
+// the bytes, and `grain` is for elements of three doubles.
+std::vector<int> parallelize(const py::object& ufunc, npy_intp grain, bool light) {
   PyUFuncObject* u = as_ufunc(ufunc);
   if (grain < 1) throw py::value_error("grain must be positive");
   std::vector<int> taken;
@@ -329,8 +332,11 @@ std::vector<int> parallelize(const py::object& ufunc, npy_intp grain) {
     } else if (f.original != u->functions[k]) {
       continue;  // somebody else replaced it since
     }
-    f.grain = grain;
-    f.least = f.math ? kLeastMath : grain;
+    npy_intp bytes = 0;
+    for (int i = 0; i < f.nargs; ++i) bytes += f.sizes[static_cast<std::size_t>(i)];
+    const npy_intp own = light ? std::max<npy_intp>(1, grain * 24 / bytes) : grain;
+    f.grain = own;
+    f.least = f.math ? kLeastMath : own;
     if (PyUFunc_ReplaceLoopBySignature(u, kEntries[static_cast<std::size_t>(slot)], types, nullptr) == 0)
       taken.push_back(slot);
   }
@@ -392,7 +398,7 @@ int import_numpy() {
 
 PYBIND11_MODULE(_core, m) {
   if (import_numpy() != 0) throw py::error_already_set();
-  m.def("parallelize", &parallelize, py::arg("ufunc"), py::arg("grain"));
+  m.def("parallelize", &parallelize, py::arg("ufunc"), py::arg("grain"), py::arg("light") = false);
   m.def("restore", &restore, py::arg("ufunc"));
   m.def("math_kernels", &math_kernels);
   m.def("threads", &turbo::threads);

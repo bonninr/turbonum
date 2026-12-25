@@ -21,20 +21,20 @@ __all__ = ["install", "installed", "parallelize", "restore", "set_threads", "thr
 
 # ufunc: the fewest elements worth a thread. The dearer an element, the fewer.
 _COSTLY, _CHEAP = 1 << 14, 1 << 15
+# These do little more than read and write, so what counts are the bytes.
+_LIGHT = frozenset(
+    """add subtract multiply negative absolute square maximum minimum fmax fmin clip sign copysign fabs positive
+    conjugate heaviside greater greater_equal less less_equal equal not_equal logical_and logical_or logical_xor
+    logical_not bitwise_and bitwise_or bitwise_xor invert left_shift right_shift isnan isinf isfinite signbit
+    deg2rad rad2deg rint floor ceil trunc""".split()
+)
 UFUNCS = {
     **dict.fromkeys(
         """exp exp2 expm1 log log2 log10 log1p sin cos tan arcsin arccos arctan sinh cosh tanh arcsinh arccosh
         arctanh cbrt power float_power arctan2 hypot logaddexp logaddexp2""".split(),
         _COSTLY,
     ),
-    **dict.fromkeys(
-        """floor_divide remainder fmod sqrt divide rint floor ceil trunc add subtract multiply negative absolute square
-        maximum minimum fmax fmin clip sign copysign reciprocal fabs positive conjugate heaviside
-        greater greater_equal less less_equal equal not_equal logical_and logical_or logical_xor logical_not
-        bitwise_and bitwise_or bitwise_xor invert left_shift right_shift isnan isinf isfinite signbit
-        deg2rad rad2deg""".split(),
-        _CHEAP,
-    ),
+    **dict.fromkeys([*"floor_divide remainder fmod sqrt divide reciprocal".split(), *sorted(_LIGHT)], _CHEAP),
 }
 
 _undo: list = []
@@ -88,7 +88,7 @@ def install(keep: int = memory.KEEP) -> None:
     _undo.append(memory.keep(keep))
     for name, grain in UFUNCS.items():
         ufunc = getattr(umath, name)
-        parallelize(ufunc, grain)
+        parallelize(ufunc, grain, name in _LIGHT)
         _undo.append(functools.partial(restore, ufunc))
         take_over(ufunc, grain)
         _undo.append(functools.partial(give_back, ufunc))

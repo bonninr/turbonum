@@ -287,7 +287,7 @@ PyObject* whole(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* nam
   for (int i = 0; i < nin; ++i)
     if ((given[static_cast<std::size_t>(i)] = type_of(args[i])) < 0) return no(6);
   const Resolved r = resolve(w, given);
-  if (!r.loop) return no(7);
+  if (!r.loop || total < 2 * r.loop->grain.load(std::memory_order_relaxed)) return no(7);
   bool converts = false;
   for (int i = 0; i < nin; ++i) converts = converts || (PyArray_CheckExact(args[i]) && PyArray_NDIM(reinterpret_cast<PyArrayObject*>(args[i])) && !PyArray_EquivTypenums(given[static_cast<std::size_t>(i)], r.types[static_cast<std::size_t>(i)]));
 

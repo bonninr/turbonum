@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -82,6 +83,8 @@ class Seats {
  public:
   struct Seat {
     int at = 0, first = 0, last = 1;  // its place; those of the cache it belongs to
+    int core = -1;                    // -1: not known
+    bool second = false;              // shares its core with a processor before it
   };
 
   static const Seats& instance() {
@@ -93,6 +96,7 @@ class Seats {
   // Processors that this process may keep busy: a container can have the time
   // of fewer than it sees.
   int allowed() const { return allowed_; }
+  int cores() const { return cores_; }
 
   // That of the processor this thread runs on, or the one with this number
   // where the system does not tell.
@@ -107,7 +111,7 @@ class Seats {
 
  private:
   Seats() {
-    allowed_ = count_ = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    cores_ = allowed_ = count_ = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
 #if defined(__linux__)
     double quota = 0, period = 0;
     if (std::ifstream file("/sys/fs/cgroup/cpu.max"); file >> quota >> period && quota > 0 && period > 0)
@@ -131,17 +135,23 @@ class Seats {
     if (row.empty()) return;
     count_ = static_cast<int>(row.size());
     allowed_ = std::min(allowed_, count_);
-    int at = 0;
+    int at = 0, seconds = 0;
     for (auto it = row.begin(); it != row.end();) {
       const int first = at;
       auto end = it;
       for (; end != row.end() && end->first.first == it->first.first; ++end) ++at;
-      for (int k = first; it != end; ++it, ++k) of_cpu_[static_cast<std::size_t>(it->second)] = {k, first, at};
+      for (int k = first, core = -1; it != end; ++it, ++k) {
+        const bool second = it->first.second.first == core;
+        core = it->first.second.first;
+        of_cpu_[static_cast<std::size_t>(it->second)] = {k, first, at, core, second};
+        seconds += second;
+      }
     }
+    cores_ = count_ - seconds;
 #endif
   }
 
-  int count_ = 1, allowed_ = 1;
+  int count_ = 1, allowed_ = 1, cores_ = 1;
   std::vector<Seat> of_cpu_;
 };
 
@@ -242,29 +252,50 @@ class Pool {
     } catch (const std::system_error&) {  // the system has no more threads to give
       limit = workers_ + 1;
     }
+    // Jobs in quick succession, as from a loop over arrays: a worker that stays
+    // awake for the next one saves the time that waking it takes.
+    linger_.store(may_linger_ && Clock::now() - last_ < kLinger, std::memory_order_relaxed);
     const auto job = std::make_shared<Job>(fn, tasks, limit - 1);
+    int asleep;
     {
-      std::lock_guard<std::mutex> lock(mutex_);
+      const auto lock = hold();
       job_ = job;
-      ++generation_;
+      open_.store(limit - 1, std::memory_order_relaxed);
+      from_.store(limit <= Seats::instance().cores() ? Seats::instance().mine(0).core : -1, std::memory_order_relaxed);
+      generation_.fetch_add(1, std::memory_order_release);
+      asleep = asleep_;
     }
-    if (limit - 1 == workers_) {
-      wake_.notify_all();
+    const int needed = limit - 1 - (workers_ - asleep);
+    if (needed >= asleep) {
+      if (asleep) wake_.notify_all();
     } else {
-      for (int k = 1; k < limit; ++k) wake_.notify_one();
+      for (int k = 0; k < needed; ++k) wake_.notify_one();
     }
     work(*job, 0);
     // The others are about to finish as well: asleep, it would take longer to
     // hear of it.
     for (int k = 0; k < kSpins && job->done.load(std::memory_order_acquire) != tasks; ++k) relax();
-    std::unique_lock<std::mutex> lock(mutex_);
+    auto lock = hold();
     finished_.wait(lock, [&] { return job->done.load(std::memory_order_acquire) == tasks; });
     job_.reset();
+    lock.unlock();
+    last_ = Clock::now();
     return true;
   }
 
  private:
-  static constexpr int kSpins = 2000, kMostThreads = 1024;
+  using Clock = std::chrono::steady_clock;
+  static constexpr int kSpins = 2000, kGiveWay = 60, kMostThreads = 1024;
+  static constexpr std::chrono::microseconds kLinger{100};
+
+  // The lock is never held for long: one that sleeps for it comes late.
+  std::unique_lock<std::mutex> hold() {
+    for (int k = 0; k < 200; ++k) {
+      if (std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock); lock) return lock;
+      relax();
+    }
+    return std::unique_lock<std::mutex>(mutex_);
+  }
 
   static std::atomic<Pool*>& current() {
     static std::atomic<Pool*> pool{nullptr};
@@ -277,8 +308,8 @@ class Pool {
     Claims claims(job, Seats::instance().mine(number));
     for (int t = claims.next(); t >= 0; t = claims.next(), ++count) (*job.fn)(t);
     t_in_task = false;
-    if (count && job.done.fetch_add(count, std::memory_order_acq_rel) + count == job.tasks) {
-      std::lock_guard<std::mutex> lock(mutex_);
+    if (count && job.done.fetch_add(count, std::memory_order_acq_rel) + count == job.tasks && number) {
+      const auto lock = hold();
       finished_.notify_all();
     }
   }
@@ -287,13 +318,39 @@ class Pool {
     std::uint64_t seen = 0;
     for (;;) {
       std::shared_ptr<Job> job;
-      {
-        std::unique_lock<std::mutex> lock(mutex_);
-        wake_.wait(lock, [&] { return generation_ != seen; });
-        seen = generation_;
+      if (!next_soon(seen)) {
+        auto lock = hold();
+        ++asleep_;
+        wake_.wait(lock, [&] { return generation_.load(std::memory_order_relaxed) != seen; });
+        --asleep_;
+        seen = generation_.load(std::memory_order_relaxed);
+        job = job_;
+      } else {
+        const auto lock = hold();
+        seen = generation_.load(std::memory_order_relaxed);
         job = job_;
       }
       if (job && job->helpers.fetch_sub(1) > 0) work(*job, number);
+    }
+  }
+
+  // Whether a job that wants another worker comes while it is worth waiting awake.
+  bool next_soon(std::uint64_t& seen) {
+    if (!linger_.load(std::memory_order_relaxed)) return false;
+    const auto until = Clock::now() + kLinger;
+    for (int k = 1;; ++k) {
+      if (const std::uint64_t now = generation_.load(std::memory_order_acquire); now != seen) {
+        // A small job goes to cores that do nothing else, if there are any.
+        if (const int from = from_.load(std::memory_order_relaxed); from >= 0) {
+          const Seats::Seat seat = Seats::instance().mine(0);
+          if (seat.second || seat.core == from)
+            for (int j = 0; j < kGiveWay && open_.load(std::memory_order_relaxed) > 0; ++j) relax();
+        }
+        if (open_.load(std::memory_order_relaxed) > 0 && open_.fetch_sub(1, std::memory_order_relaxed) > 0) return true;
+        seen = now;
+      }
+      relax();
+      if (k % 32 == 0 && Clock::now() > until) return false;
     }
   }
 
@@ -301,7 +358,15 @@ class Pool {
   std::mutex caller_, mutex_;
   std::condition_variable wake_, finished_;
   std::shared_ptr<Job> job_;
-  std::uint64_t generation_ = 0;
+  std::atomic<std::uint64_t> generation_{0};
+  std::atomic<int> open_{0};   // workers that the newest job still has room for
+  std::atomic<int> from_{-1};  // the core that a small one comes from
+  int asleep_ = 0;
+  // Not where waiting awake takes the time of others: in a container with the
+  // time of much fewer processors than it sees.
+  const bool may_linger_ = Seats::instance().allowed() * 10 >= Seats::instance().count() * 9;
+  std::atomic<bool> linger_{false};
+  Clock::time_point last_{};
 };
 
 std::atomic<int> g_override{0};
