@@ -91,49 +91,51 @@ Forty whole programs from well-known tutorials, over made-up data of a realistic
 
 | Program | numpy ms | turbonum ms | Faster |
 |---|---|---|---|
-| web log | 397.4 | 29.6 | 13.43x |
-| distances on earth | 74.6 | 7.1 | 10.51x |
-| table of text | 52.9 | 6.0 | 8.82x |
-| photo | 209.4 | 30.3 | 6.91x |
-| k means | 549.4 | 81.3 | 6.76x |
-| vegetation | 155.2 | 23.4 | 6.63x |
-| perlin noise | 945.6 | 146.1 | 6.47x |
-| n body | 443.6 | 80.2 | 5.53x |
-| hillshade | 127.2 | 24.2 | 5.26x |
-| mandelbrot | 270.7 | 52.7 | 5.14x |
-| random walks | 57.2 | 11.4 | 5.02x |
-| sensor | 135.1 | 27.7 | 4.88x |
-| equalize | 118.3 | 25.6 | 4.62x |
-| option prices | 62.0 | 13.7 | 4.53x |
-| heat | 380.3 | 84.7 | 4.49x |
-| moving averages | 36.7 | 8.2 | 4.48x |
-| salesman | 334.5 | 83.3 | 4.02x |
-| portfolio risk | 114.3 | 29.0 | 3.94x |
-| flock | 294.5 | 81.3 | 3.62x |
-| portfolio weights | 64.2 | 18.1 | 3.55x |
-| asian options | 155.0 | 43.8 | 3.54x |
-| kalman | 95.4 | 29.7 | 3.21x |
-| word counts | 128.2 | 41.6 | 3.08x |
-| orbits | 100.6 | 38.2 | 2.63x |
-| attention | 31.9 | 12.4 | 2.57x |
-| logistic regression | 60.3 | 24.3 | 2.48x |
-| primes | 16.6 | 7.1 | 2.34x |
-| nearest neighbours | 66.8 | 30.0 | 2.23x |
-| sound | 55.5 | 27.5 | 2.02x |
-| convolution layer | 10.2 | 5.2 | 1.96x |
-| gene expression | 36.8 | 19.1 | 1.93x |
-| softmax classifier | 102.8 | 54.4 | 1.89x |
-| game of life | 32.4 | 17.5 | 1.85x |
-| page rank | 228.2 | 130.5 | 1.75x |
-| lattice boltzmann | 327.3 | 193.1 | 1.69x |
-| reaction | 134.1 | 82.5 | 1.63x |
-| rainfall | 4.6 | 3.1 | 1.48x |
-| linear regression | 37.1 | 31.1 | 1.19x |
-| svd compression | 190.0 | 185.0 | 1.03x |
-| neural network | 112.5 | 114.5 | 0.98x |
-| geometric mean | | | **3.30x** |
+| web log | 404.3 | 29.5 | 13.69x |
+| distances on earth | 76.2 | 7.6 | 10.02x |
+| table of text | 52.9 | 6.7 | 7.84x |
+| photo | 211.0 | 29.2 | 7.23x |
+| vegetation | 162.5 | 23.4 | 6.96x |
+| perlin noise | 967.9 | 150.1 | 6.45x |
+| k means | 554.1 | 86.6 | 6.40x |
+| n body | 456.4 | 81.1 | 5.63x |
+| mandelbrot | 276.7 | 50.8 | 5.45x |
+| random walks | 57.8 | 10.7 | 5.43x |
+| hillshade | 129.2 | 24.7 | 5.23x |
+| sensor | 138.9 | 26.8 | 5.18x |
+| heat | 394.4 | 84.2 | 4.69x |
+| option prices | 64.6 | 13.8 | 4.67x |
+| equalize | 120.8 | 26.4 | 4.57x |
+| moving averages | 36.9 | 8.2 | 4.48x |
+| portfolio risk | 116.1 | 28.3 | 4.10x |
+| salesman | 350.4 | 85.6 | 4.09x |
+| portfolio weights | 65.7 | 17.3 | 3.79x |
+| flock | 300.8 | 80.7 | 3.73x |
+| asian options | 156.3 | 43.3 | 3.61x |
+| kalman | 99.1 | 30.8 | 3.22x |
+| word counts | 123.3 | 39.8 | 3.10x |
+| attention | 35.5 | 12.4 | 2.86x |
+| orbits | 104.2 | 39.8 | 2.62x |
+| primes | 16.8 | 6.9 | 2.43x |
+| logistic regression | 58.8 | 24.6 | 2.39x |
+| sound | 55.9 | 27.8 | 2.01x |
+| game of life | 33.7 | 17.2 | 1.96x |
+| nearest neighbours | 66.2 | 33.8 | 1.96x |
+| gene expression | 37.3 | 19.8 | 1.89x |
+| page rank | 222.2 | 129.2 | 1.72x |
+| reaction | 134.3 | 82.3 | 1.63x |
+| lattice boltzmann | 336.5 | 216.2 | 1.56x |
+| convolution layer | 10.1 | 6.9 | 1.47x |
+| rainfall | 4.7 | 3.2 | 1.45x |
+| softmax classifier | 108.8 | 76.0 | 1.43x |
+| linear regression | 38.6 | 28.5 | 1.35x |
+| neural network | 117.5 | 113.7 | 1.03x |
+| svd compression | 184.5 | 185.3 | 1.00x |
+| geometric mean | | | **3.28x** |
 
 Programs that spend their time in products of matrices stay near 1x: numpy's own library already runs those on all cores.
+
+A single light operation or a sum over less than 3 MB (393,216 numbers of `float64`) runs on one core, near the speed of numpy; chains of operations and functions such as `exp` use all cores from much shorter arrays on.
 
 On an Intel Core i3-3220 (2012: 2 cores, 4 threads, SSE4.2 without AVX2) the 44 single operations with 1,000,000 values reach **3.44x**. Highest: `unique` with the inverse 39.2x, `isin` 24.1x. Lowest: `exp` of 1000 items 1.00x, `sort` of 1000 items 1.11x, `nonzero` 1.17x, `x * 2.5 + y` 1.20x.
 
