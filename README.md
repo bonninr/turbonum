@@ -2,7 +2,7 @@
 
 [![Wheels](https://github.com/bonninr/turbonum/actions/workflows/wheels.yml/badge.svg)](https://github.com/bonninr/turbonum/actions/workflows/wheels.yml) [![Release](https://img.shields.io/github/v/release/bonninr/turbonum)](https://github.com/bonninr/turbonum/releases) [![BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE)
 
-turbonum runs numpy on all cores. Programs stay as they are, and results are the same bit for bit; the few exceptions, about NaN and warnings, are listed below.
+turbonum runs numpy on all cores. Programs stay as they are, and results are the same bit for bit; the few exceptions, about NaN and warnings, are listed below, and those of ARM64 and macOS under [Build and test](#build-and-test).
 
 | Measured on 12 cores | Against numpy |
 |---|---|
