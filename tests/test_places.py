@@ -150,7 +150,9 @@ def test_columns_in_order(dtype):
         x[r.random(x.shape) < 0.05] = -0.0
     for kind, y in itertools.product((None, "stable", "heapsort", "mergesort"), (x, x.T, x[:, :1], x[::2], np.asfortranarray(x), x.reshape(30, 9000))):
         for axis in (0, 1, -2):
-            _both(lambda: np.sort(y, axis, kind))
+            # On ARM numpy's default sort leaves zeros of both signs in an order that varies.
+            zeros = np.dtype(dtype).kind == "f" and kind is None and not turbonum.kernels.X86
+            _both(lambda: np.sort(y, axis, kind) + 0.0 if zeros else np.sort(y, axis, kind))
             _both(lambda: np.argsort(y, axis=axis, kind=kind))
 
 

@@ -144,6 +144,8 @@ def install(keep: int = memory.KEEP) -> None:
     _undo.append(memory.keep(keep))
     chains = True
     for name, grain in UFUNCS.items():
+        if name == "reciprocal" and not kernels.X86:
+            continue  # of the integer 0: numpy's own loops give this and that, by length and stride
         ufunc = getattr(umath, name)
         parallelize(ufunc, grain, name in _LIGHT)
         _undo.append(functools.partial(restore, ufunc))

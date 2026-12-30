@@ -146,11 +146,14 @@ def _share(job, ranges):
     return found
 
 
-def rows(function, array, axis: int = 0, most: int | None = None):
-    """function(array) computed piece by piece along `axis`, joined; or None."""
+def rows(function, array, axis: int = 0, most: int | None = None, group: int = 1):
+    """function(array) computed piece by piece along `axis`, joined; or None.
+    Cuts lie at multiples of `group` rows."""
     axis %= array.ndim
     head = (slice(None),) * axis
-    found = pieces(lambda lo, hi: function(array[(*head, slice(lo, hi))]), bounds(array.shape[axis], most))
+    n = array.shape[axis]
+    ranges = [(lo * group, min(hi * group, n)) for lo, hi in bounds(-(-n // group), most)]
+    found = pieces(lambda lo, hi: function(array[(*head, slice(lo, hi))]), ranges)
     if found is None or not all(type(x) is np.ndarray for x in found):
         return None
     return _join(found, min(axis, found[0].ndim - 1))

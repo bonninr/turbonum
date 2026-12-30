@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import os
+import platform
 import re
 
 import numpy as np
@@ -17,6 +18,7 @@ from numpy.lib import _histograms_impl, _npyio_impl
 
 from . import _core, split
 
+X86 = platform.machine().lower() in ("x86_64", "amd64")
 MIN_LONG = 1 << 16    # items of a line for a kernel
 MIN_BYTES = 1 << 20   # of a line, where numpy has a fast loop too
 MIN_PLACES = 1 << 19  # items to look through for those that are not zero
@@ -225,6 +227,12 @@ def take_along_axis(original, arr, indices, axis=-1):
     return _core.along(arr, indices, None, axis % arr.ndim if -arr.ndim <= axis < arr.ndim else -1)
 
 
+# numpy transforms 2 or 4 lines at once and the last ones singly. Compilers for
+# ARM round a * b + c once in the one loop and twice in the other: there the
+# lines that go together must stay together.
+_LINES = 1 if X86 else 4
+
+
 def _transform(original, a, n=None, axis=-1, norm=None, out=None):
     """A Fourier transform of many lines: each on its own."""
     if type(a) is not np.ndarray or a.ndim < 2 or type(axis) is not int or not -a.ndim <= axis < a.ndim or out is not None or a.size < MIN_ITEMS or a.dtype.kind not in "biufc":
@@ -233,7 +241,7 @@ def _transform(original, a, n=None, axis=-1, norm=None, out=None):
     across = max((k for k in range(a.ndim) if k != axis), key=lambda k: a.shape[k])
     if not a.flags.c_contiguous or (across and any(m > 1 for m in a.shape[:across])):
         return None
-    return split.rows(lambda part: original(part, n, axis, norm), a, across)
+    return split.rows(lambda part: original(part, n, axis, norm), a, across, group=_LINES)
 
 
 TRANSFORMS = {name: _transform for name in ("fft", "ifft", "rfft", "irfft", "hfft", "ihfft")}

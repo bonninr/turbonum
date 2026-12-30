@@ -23,7 +23,7 @@ def _run(job):
             found = job()
         except Exception as error:
             return type(error), str(error)
-    return found.dtype, found.shape, found.strides, found.tobytes(), found.flags.writeable, [(re.sub("0x[0-9a-f]+", "", str(w.message)), w.filename) for w in seen]
+    return found.dtype, found.shape, found.strides, found.tobytes(), found.flags.writeable, [(re.sub("0x[0-9a-fA-F]+", "", str(w.message)), w.filename) for w in seen]
 
 
 def _both(job):
