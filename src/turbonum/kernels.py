@@ -404,13 +404,35 @@ def dot(original, a, b, out=None):
     return np.matmul(a, b)
 
 
+@functools.cache
+def steady_products() -> bool:
+    """Whether a dot product has the same bits wherever its numbers lie in
+    memory. Not in Apple's BLAS: there the parts of a sliding sum round in
+    another way than the whole does."""
+    r = np.random.default_rng(0)
+    for kind in ("f", "d"):
+        x, y = r.normal(size=(2, 67)).astype(kind)
+        for n in (7, 18, 33, 67):
+            seen = set()
+            for places in range(64):
+                at = places % 8, places // 8
+                held = [np.empty(n + 24, kind) for _ in at]
+                parts = [h[-(h.ctypes.data // h.itemsize) % 8 + k :][:n] for h, k in zip(held, at)]
+                for part, whole in zip(parts, (x, y)):
+                    part[:] = whole[:n]
+                seen.add(np.dot(*parts).tobytes())
+            if len(seen) > 1:
+                return False
+    return True
+
+
 def _slid(a, v, mode):
     """np.correlate of a long `a` and a short real `v`: each value is a dot
     product of its own, so stretches of the result are made side by side."""
     n, m = len(a), len(v)
     if not a.ndim == v.ndim == 1 or a.dtype != v.dtype or a.dtype.char not in "fd" or mode not in ("valid", "same", "full"):
         return None
-    if not 1 < m <= MOST_SLID or n < 4 * m or n * (m + 4) < MIN_WORK or _core.threads() < 2 or split.in_worker():
+    if not 1 < m <= MOST_SLID or n < 4 * m or n * (m + 4) < MIN_WORK or _core.threads() < 2 or split.in_worker() or not steady_products():
         return None
     slide = np.correlate if type(np.correlate) is not _core.Routed else np.correlate.__wrapped__
     left, right = {"valid": (0, 0), "same": (m // 2, m - m // 2 - 1), "full": (m - 1, m - 1)}[mode]

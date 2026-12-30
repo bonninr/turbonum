@@ -215,6 +215,8 @@ The processor decides between the loops for AVX2 and, on Linux and macOS, those 
 
 On ARM64 numpy's own `sort` leaves zeros of both signs in an order that varies from call to call, and `reciprocal` of the integer 0 depends on the length of the array; the results there are numpy's in the same sense.
 
+On macOS numpy takes dot products from the BLAS of the system, whose last bits depend on where the numbers lie in memory: two calls with equal numbers may differ in numpy itself. `np.convolve` and `np.correlate` run in numpy there.
+
 `tools/tables.py` writes the tables of the math functions, `csrc/math_tables.h`.
 
 ## Roadmap
