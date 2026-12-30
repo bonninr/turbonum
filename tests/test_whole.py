@@ -54,7 +54,7 @@ def lay(r, shape, dtype, kind=None):
 
 def lost(warning):
     """Apple's BLAS leaves this warning out now and then, in numpy alone too."""
-    return sys.platform == "darwin" and str(warning.message) == "invalid value encountered in matmul"
+    return sys.platform == "darwin" and str(warning.message) in {f"invalid value encountered in {f}" for f in ("matmul", "dot", "vecdot", "inner")}
 
 
 def outcome(f, *args, **options):
