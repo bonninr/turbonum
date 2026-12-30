@@ -1,13 +1,31 @@
 # turbonum
 
-Runs numpy on all cores. Programs stay as they are, and results are the same bit for bit.
+[![Wheels](https://github.com/bonninr/turbonum/actions/workflows/wheels.yml/badge.svg)](https://github.com/bonninr/turbonum/actions/workflows/wheels.yml) [![Release](https://img.shields.io/github/v/release/bonninr/turbonum)](https://github.com/bonninr/turbonum/releases) [![BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue)](LICENSE)
+
+turbonum runs numpy on all cores. Programs stay as they are, and results are the same bit for bit; the few exceptions, about NaN and warnings, are listed below.
+
+| Measured on 12 cores | Against numpy |
+|---|---|
+| 40 whole programs, geometric mean | **3.28x** |
+| 44 single operations on 2,000,000 values, geometric mean | **17.53x** |
+
+Conditions and every single figure are under [Speed](#speed).
+
+## Install
+
+```
+pip install --find-links https://github.com/bonninr/turbonum/releases/expanded_assets/v0.1.0 \
+    turbonum==0.1.0
+```
+
+Wheels for Python 3.12 to 3.15 on Linux (x86-64, ARM64), Windows (x86-64, ARM64) and macOS (Intel, Apple silicon). Needs numpy 2.5; chains of operations run in one pass on Python 3.13. From source, with a C++20 compiler: `pip install git+https://github.com/bonninr/turbonum`.
+
+## Use
 
 ```python
 import turbonum
 turbonum.install()
 ```
-
-Status: draft. Tested on Linux x64 with Python 3.13 and numpy 2.5.
 
 ## What may differ from numpy
 
@@ -37,7 +55,12 @@ In a chain of operations, on Python 3.13:
 - **Lookups**: `np.interp` and `np.searchsorted`.
 - **Short arrays**: `np.sort` of 64-bit numbers and the math functions with kernels of their own (`exp`, `log`, `sin`, `cos`, `arctan`, `power`, `arctan2`, `fmod`, `remainder`, `floor_divide`), from a few items on, on processors with AVX2.
 
+## Speed
+
 Speed-up over numpy 2.5.5, 2,000,000 values, 24 threads on a 12-core Ryzen 9 5900X with Linux, otherwise idle, median of 5 rounds (`python bench/bench.py 2000000 5`). float64 unless noted; `ids` are integers below 1000:
+
+<details>
+<summary>All 44 cases</summary>
 
 | Case | numpy ms | turbonum ms | Faster |
 |---|---|---|---|
@@ -87,7 +110,12 @@ Speed-up over numpy 2.5.5, 2,000,000 values, 24 threads on a 12-core Ryzen 9 590
 | sort, 1000 items | 5.66 | 3.69 | 1.53x |
 | geometric mean of 44 cases | | | **17.53x** |
 
+</details>
+
 Forty whole programs from well-known tutorials, over made-up data of a realistic size, 24 threads on a 12-core Ryzen 9 3900X with Linux: the median of 3 rounds (`python bench/programs.py --rounds 3`). Results are identical in all of them:
+
+<details>
+<summary>All 40 programs</summary>
 
 | Program | numpy ms | turbonum ms | Faster |
 |---|---|---|---|
@@ -133,6 +161,12 @@ Forty whole programs from well-known tutorials, over made-up data of a realistic
 | svd compression | 184.5 | 185.3 | 1.00x |
 | geometric mean | | | **3.28x** |
 
+</details>
+
+| Slower than numpy | Speed |
+|---|---|
+| `np.unique` with `return_inverse=True`, 36,500 spread integers | 0.84x |
+
 Programs that spend their time in products of matrices stay near 1x: numpy's own library already runs those on all cores.
 
 A single light operation or a sum over less than 3 MB (393,216 numbers of `float64`) runs on one core, near the speed of numpy; chains of operations and functions such as `exp` use all cores from much shorter arrays on.
@@ -177,7 +211,7 @@ python -m pytest
 
 `TURBO_THREADS` or `turbonum.set_threads(n)` limits the threads.
 
-The processor decides between the loops for AVX2 and, on Linux and macOS, those for SSE4.2; `TURBONUM_SIMD=sse4` asks for the latter and `TURBONUM_SIMD=basic` for neither. The loops for ARM64 (NEON) are untested and off: `TURBONUM_SIMD=neon` turns them on. The presets `sse4`, `pi5`, `pi4` and `pi3` in `CMakePresets.json` compile everything for one processor.
+The processor decides between the loops for AVX2 and, on Linux and macOS, those for SSE4.2; `TURBONUM_SIMD=sse4` asks for the latter and `TURBONUM_SIMD=basic` for neither. On ARM64 the plain C++ loops run; those for NEON are experimental, and `TURBONUM_SIMD=neon` turns them on. The presets `sse4`, `pi5`, `pi4` and `pi3` in `CMakePresets.json` compile everything for one processor.
 
 `tools/tables.py` writes the tables of the math functions, `csrc/math_tables.h`.
 
@@ -186,3 +220,11 @@ The processor decides between the loops for AVX2 and, on Linux and macOS, those 
 - Default `argsort` of arrays with ties, and sorting of arrays with zeros of both signs.
 - Chains of operations for Python 3.12 and 3.14.
 - Free-threaded Python.
+
+Same family: [turbopan](https://github.com/bonninr/turbopan) for pandas, [turbosci](https://github.com/bonninr/turbosci) for scipy, [turbosk](https://github.com/bonninr/turbosk) for scikit-learn.
+
+## Licence
+
+BSD 3-Clause, the licence of numpy itself: see `LICENSE`. `NOTICE` names the works whose formulas and order of operations the code follows, with their licences.
+
+turbonum is an independent project, not affiliated with or endorsed by the numpy project.

@@ -19,7 +19,7 @@ from . import kernels, memory, randoms, split
 from . import _core
 from ._core import Routed, give_back, parallelize, restore, set_threads, take_over, threads
 
-__version__ = "0.2.0"
+__version__ = "0.1.0"
 __all__ = ["install", "installed", "parallelize", "restore", "set_threads", "threads", "uninstall"]
 
 # ufunc: the fewest elements worth a thread. The dearer an element, the fewer.
