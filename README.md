@@ -213,6 +213,8 @@ python -m pytest
 
 The processor decides between the loops for AVX2 and, on Linux and macOS, those for SSE4.2; `TURBONUM_SIMD=sse4` asks for the latter and `TURBONUM_SIMD=basic` for neither. On ARM64 the plain C++ loops run; those for NEON are experimental, and `TURBONUM_SIMD=neon` turns them on. The presets `sse4`, `pi5`, `pi4` and `pi3` in `CMakePresets.json` compile everything for one processor.
 
+On ARM64 numpy's own `sort` leaves zeros of both signs in an order that varies from call to call, and `reciprocal` of the integer 0 depends on the length of the array; the results there are numpy's in the same sense.
+
 `tools/tables.py` writes the tables of the math functions, `csrc/math_tables.h`.
 
 ## Roadmap
