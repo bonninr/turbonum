@@ -643,7 +643,7 @@ PyObject* masked(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* na
     for (std::size_t j = 0; j <= sign; ++j) std::swap(steps[j][inner], steps[j][longest]);
   }
   const npy_intp line = shape[inner], lines = total / line;
-  const npy_intp pieces = threads() < 2 || is_inline() ? 1 : std::min(lines, evenly(std::clamp<npy_intp>(total / (1 << 14), 1, 3 * threads())));
+  const npy_intp pieces = threads() < 2 || is_inline() ? 1 : std::min<npy_intp>(lines, evenly(std::clamp<npy_intp>(total / (1 << 14), 1, 3 * threads())));
   std::atomic<int> raised{0};
   const Loop& f = *r.loop;
   Py_BEGIN_ALLOW_THREADS
