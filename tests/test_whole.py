@@ -61,6 +61,16 @@ def outcome(f, *args, **options):
     return value, sorted(str(w.message) for w in seen)
 
 
+def same_bytes(a, b, about=""):
+    """The first places that differ; pytest would compare long bytes for an hour."""
+    alike = a.tobytes() == b.tobytes()
+    if not alike:
+        x, y = (np.frombuffer(z.tobytes(), z.dtype) for z in (a, b))
+        where = np.flatnonzero((np.frombuffer(a.tobytes(), "u1") != np.frombuffer(b.tobytes(), "u1")).reshape(x.size, -1).any(axis=1))
+        shown = [(int(k), x[k].item(), y[k].item()) for k in where[:5]]
+        pytest.fail(f"{about}: {where.size} of {x.size} differ, first (place, numpy, turbonum): {shown}", pytrace=False)
+
+
 def assert_same(a, b, about):
     assert a[1] == b[1], about
     a, b = a[0], b[0]
@@ -69,7 +79,7 @@ def assert_same(a, b, about):
         return
     assert type(a) is type(b) and a.dtype == b.dtype and a.shape == b.shape, about
     assert a.strides == b.strides and a.flags.c_contiguous == b.flags.c_contiguous, about
-    assert a.tobytes() == b.tobytes(), about
+    same_bytes(a, b, about)
 
 
 def both(f, args, about, **options):
@@ -151,7 +161,7 @@ def test_outputs_that_overlap():
             turbonum.install()
             move(b)
             turbonum.uninstall()
-        assert a.tobytes() == b.tobytes()
+        same_bytes(a, b)
 
 
 def test_what_goes_on_to_numpy():
@@ -334,7 +344,7 @@ def test_booleans_of_other_bytes():
         turbonum.install()
         found = call()
         turbonum.uninstall()
-        assert expected.tobytes() == found.tobytes()
+        same_bytes(expected, found)
 
 
 @pytest.mark.parametrize("seed", range(8))
