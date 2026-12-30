@@ -13,6 +13,10 @@ namespace turbo {
 
 namespace py = pybind11;
 
+#if PY_VERSION_HEX < 0x030D0000
+using PyCFunctionFastWithKeywords = _PyCFunctionFastWithKeywords;  // its name before 3.13
+#endif
+
 // A method of a type that ours stands in for.
 struct Method {
   const char* name;
