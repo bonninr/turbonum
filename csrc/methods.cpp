@@ -82,6 +82,18 @@ struct Truth {  // a boolean: every byte but zero is true
   }
 };
 
+// A number in another type. Floats beyond a small whole type are up to the
+// compiler; on x86 numpy keeps the low bits of a 32-bit integer, where vectors
+// of some compilers stop at the ends of the small type.
+template <class To, class From>
+To number(From v) {
+#if defined(_M_X64) || defined(__x86_64__)
+  if constexpr (std::is_floating_point_v<From> && std::is_integral_v<To> && sizeof(To) < sizeof(std::int32_t))
+    return static_cast<To>(static_cast<std::int32_t>(v));
+#endif
+  return static_cast<To>(v);
+}
+
 template <class From, class To, bool ToBool>
 void convert(const char* in, char* out, npy_intp n) {
   const From* __restrict a = reinterpret_cast<const From*>(in);
@@ -89,7 +101,7 @@ void convert(const char* in, char* out, npy_intp n) {
   for (npy_intp i = 0; i < n; ++i) {
     if constexpr (std::is_same_v<From, Truth>) o[i] = static_cast<To>(a[i]);
     else if constexpr (ToBool) o[i] = a[i] != From(0);
-    else o[i] = static_cast<To>(a[i]);
+    else o[i] = number<To>(a[i]);
   }
 }
 

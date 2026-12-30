@@ -1,4 +1,5 @@
 """Operations on whole arrays: values, type, layout, warnings and errors are those of numpy."""
+import sys
 import warnings
 
 import numpy as np
@@ -51,6 +52,11 @@ def lay(r, shape, dtype, kind=None):
     return x
 
 
+def lost(warning):
+    """Apple's BLAS leaves this warning out now and then, in numpy alone too."""
+    return sys.platform == "darwin" and str(warning.message) == "invalid value encountered in matmul"
+
+
 def outcome(f, *args, **options):
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("always")
@@ -58,7 +64,7 @@ def outcome(f, *args, **options):
             value = f(*args, **options)
         except Exception as error:
             value = (type(error), str(error))
-    return value, sorted(str(w.message) for w in seen)
+    return value, sorted(str(w.message) for w in seen if not lost(w))
 
 
 def same_bytes(a, b, about=""):
@@ -335,6 +341,15 @@ def test_any_method(seed, make):
         with np.errstate(all=r.choice(["warn", "ignore", "raise"], p=[0.7, 0.2, 0.1])):
             both(call, [x], (what, x.dtype, x.shape, x.strides))
     assert _core.indexed() + _core.methods_taken() > taken
+
+
+@pytest.mark.parametrize("kind", list("bBhHiIlLqQ"))
+@pytest.mark.parametrize("floats", ["f", "d"])
+def test_floats_beyond_whole_types(floats, kind):
+    r = np.random.default_rng(3)
+    for most in (3, 200, 300, 40_000, 70_000, 2e9):
+        for x in (r.uniform(-most, most, 1_000_000), r.uniform(0, most, 1_000_003), np.round(r.uniform(-most, most, 1_000_000))):
+            both(lambda a: a.astype(kind), [x.astype(floats)], (floats, kind, most))
 
 
 def test_booleans_of_other_bytes():
