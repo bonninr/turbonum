@@ -88,6 +88,19 @@ def test_ufuncs(dtype):
         _both(job)
 
 
+def test_exponents_for_many():
+    r = np.random.default_rng(3)
+    for dtype in ("f8", "f4"):
+        x, powers = (r.normal(size=(5, 131)) + 0.1).astype(dtype), np.array([1, 2, 0.5, 4, 2], dtype)
+        for f in (np.power, np.float_power):
+            for y in (x, np.abs(x), x[0], x[:, :5]):
+                for e in (powers[:, None], powers[1:2], powers[1], powers[:, None, None], 2, 3.0):
+                    _both(lambda: f(y, e))
+            _both(lambda: f(x[:, :5], powers))
+            _both(lambda: f(np.tile(x, (20, 30)), np.tile(powers, 20)[:, None]))
+        _both(lambda: np.power(x, powers[:, None], out=np.zeros_like(x), where=x < 1))
+
+
 def test_errors_as_set():
     x = np.array([0.0, 1.0, -1.0])
     for how in ("ignore", "warn", "raise"):

@@ -62,6 +62,7 @@ struct Resolved {
 
 struct Whole {
   PyUFuncObject* ufunc = nullptr;
+  bool power = false;  // a loop that does other sums for one exponent than for many
   vectorcallfunc original = nullptr;
   npy_intp least = 0;
   std::vector<Resolved> known;
@@ -259,6 +260,15 @@ bool put_number(PyObject* o, int given, int wanted, char* to) {
   return false;
 }
 
+// Whether some exponents, but not all, are for several numbers each. numpy's
+// iterator then hands most of them over one by one, and squares are powers like
+// others there.
+bool shares_exponents(const Whole& w, PyObject* const* args, const npy_intp* shape, int ndim) {
+  if (!w.power || !PyArray_CheckExact(args[1])) return false;
+  auto* a = reinterpret_cast<PyArrayObject*>(args[1]);
+  return PyArray_SIZE(a) > 1 && !(PyArray_NDIM(a) == ndim && PyArray_CompareLists(PyArray_DIMS(a), shape, ndim));
+}
+
 // The result of a call for few elements, at once: numpy's own way there takes
 // longer than the loop. nullptr without an error for what is numpy's to do.
 PyObject* little(Whole& w, PyObject* const* args) {
@@ -286,7 +296,7 @@ PyObject* little(Whole& w, PyObject* const* args) {
     shape[ndim - k] = size;
     total *= size;
   }
-  if (total == 0 || total > kFew) return nullptr;
+  if (total == 0 || total > kFew || shares_exponents(w, args, shape, ndim)) return nullptr;
   for (int i = 0; i < nin; ++i)
     if ((given[static_cast<std::size_t>(i)] = type_of(args[i])) < 0) return nullptr;
   const Resolved& found = resolve(w, given);
@@ -451,6 +461,7 @@ PyObject* whole(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* nam
   }
   const bool large = total >= w.least && threads() >= 2 && !is_inline();
   if (!large && total < least_chain()) return no(5);
+  if (shares_exponents(w, args, shape.data(), ndim)) return no(19);
 
   std::array<int, kMaxArgs> given{};
   for (int i = 0; i < nin; ++i)
@@ -632,6 +643,7 @@ PyObject* masked(Whole& w, PyObject* const* args, Py_ssize_t count, PyObject* na
     PyArrayObject* a = ops[i].array();
     if (!PyArray_ISBEHAVED_RO(a) || !lay(k, a) || (array && PyArray_NDIM(a) && !apart(a, o))) return nullptr;
   }
+  if (shares_exponents(w, args, PyArray_DIMS(o), ndim)) return nullptr;
   const auto last = static_cast<std::size_t>(nin), sign = last + 1, inner = static_cast<std::size_t>(ndim - 1);
   if (!lay(last, o) || !lay(sign, m)) return nullptr;
   // Along a short last axis, as of points in space, the loop would run for a few
@@ -728,6 +740,7 @@ bool take_over(const py::object& o, npy_intp grain) {
     w = g_all.back().get();
     Py_INCREF(u);  // its address names the entry
     w->ufunc = u;
+    w->power = std::strcmp(u->name, "power") == 0 || std::strcmp(u->name, "float_power") == 0;
     std::size_t at = place(u);
     while (g_table[at]) at = (at + 1) % kTable;
     g_table[at] = w;
