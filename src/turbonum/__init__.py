@@ -177,7 +177,8 @@ def install(keep: int = memory.KEEP) -> None:
     for name in QUICK_LINALG:
         _patch(np.linalg, name, None, (), name)
     if chains:  # results may be held back only if every operator is taken over
-        _core.set_instructions(dict(opcode.opmap), dict(getattr(opcode, "_inline_cache_entries", {})))
+        caches = getattr(opcode, "_inline_cache_entries", {})  # a list before 3.13, which is the one version that needs it
+        _core.set_instructions(dict(opcode.opmap), caches if type(caches) is dict else {})
         _undo.append(functools.partial(_core.set_instructions, {}, {}))
 
 
