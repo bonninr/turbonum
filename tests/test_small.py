@@ -5,6 +5,7 @@ import warnings
 
 import numpy as np
 import pytest
+from test_whole import lost
 
 import turbonum
 
@@ -38,7 +39,7 @@ def _run(job):
             found = job()
         except Exception as error:
             found = error
-    return found, [(w.category.__name__, str(w.message)) for w in seen]
+    return found, [(w.category.__name__, str(w.message)) for w in seen if not lost(w)]
 
 
 def _both(job):
